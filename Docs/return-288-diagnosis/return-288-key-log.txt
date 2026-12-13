@@ -1,0 +1,43 @@
+SHA 71d419c422ae9e399acb89b6066e5fac833102e8
+GCC 16.2.0 -std=gnu11 -Wall -Wextra -Werror -O1 -g
+288 mm/s, kept OGM, guard evaluated but not enforced, 10 ms simulation step, 200 ms planner
+Instrumented copies only. Original assertions/settings and test output preserved.
+
+PLANNER
+tick=300 ogm_version=256 result=0 why=ok changed=0 progress=2 offpath_mm=131.820511 kept_cost=5542 new_cost=5520 n=16 queue_refill=0
+tick=320 ogm_version=258 result=0 why=ok changed=0 progress=3 offpath_mm=132.656387 kept_cost=5482 new_cost=5486 n=16 queue_refill=0
+tick=340 ogm_version=260 result=0 why=ok changed=0 progress=4 offpath_mm=117.771873 kept_cost=5422 new_cost=5455 n=16 queue_refill=0
+tick=360 ogm_version=262 result=0 why=ok changed=0 progress=5 offpath_mm=90.074699 kept_cost=5362 new_cost=5419 n=16 queue_refill=0
+tick=380 ogm_version=264 result=3 why=start_blocked changed=0 progress=0 offpath_mm=0.000000 kept_cost=0 new_cost=0 n=0 queue_refill=0
+Selected-path psm_clear passed at every sampled point on the 3.00/3.20/3.40/3.60 maps. Min distance to (61,61) rectangle = 136.499008 mm.
+Kept-path psm_clear passed all 5504 samples on each of the 3.70 and 3.80 maps.
+
+TARGET CHANGES
+tick=0 event=skip idx=1 wx=2695 wy=2794 dist_mm=60.299255 forward_mm=-60.000000 x=2755.000000 y=2800.000000 heading=0.000000
+tick=0 event=skip idx=2 wx=2636 wy=2783 dist_mm=120.208153 forward_mm=-119.000000 x=2755.000000 y=2800.000000 heading=0.000000
+tick=0 event=skip idx=3 wx=2579 wy=2766 dist_mm=179.254013 forward_mm=-176.000000 x=2755.000000 y=2800.000000 heading=0.000000
+tick=0 event=skip idx=4 wx=2524 wy=2742 dist_mm=238.170105 forward_mm=-231.000000 x=2755.000000 y=2800.000000 heading=0.000000
+tick=0 event=skip idx=5 wx=2472 wy=2711 dist_mm=296.664795 forward_mm=-283.000000 x=2755.000000 y=2800.000000 heading=0.000000
+tick=0 event=track idx=6 wx=2425 wy=2675 dist_mm=352.881012 forward_mm=-330.000000 x=2755.000000 y=2800.000000 heading=0.000000
+tick=336 event=retire idx=6 wx=2425 wy=2675 dist_mm=149.384506 forward_mm=139.153336 x=2567.385010 y=2629.808838 heading=-176.280380
+tick=336 event=track idx=7 wx=2382 wy=2633 dist_mm=185.412476 forward_mm=184.787476 x=2567.385010 y=2629.808838 heading=-176.280380
+tick=350 event=retire idx=7 wx=2382 wy=2633 dist_mm=149.575027 forward_mm=149.245789 x=2531.491699 y=2628.008057 heading=-178.110306
+tick=350 event=track idx=8 wx=2344 wy=2586 dist_mm=192.140091 forward_mm=188.774963 x=2531.491699 y=2628.008057 heading=-178.110306
+tick=365 event=retire idx=8 wx=2344 wy=2586 dist_mm=149.628738 forward_mm=147.998596 x=2488.476074 y=2624.928467 heading=-173.385269
+tick=365 event=track idx=9 wx=2312 wy=2536 dist_mm=197.615982 forward_mm=185.545197 x=2488.476074 y=2624.928467 heading=-173.385269
+
+CONTROL AND CLEARANCE (phase post_step for tick 364 is the pose at t = 3.65 s)
+tick=364 phase=track ogm_version=262 x=2491.334473 y=2625.244141 heading=-173.700272 bx=2446.606201 by=2620.306396 wall_mm=170.340210 rect_mm=120.354256 cell61_log=0 psm_clear=1 active=1 idx=8 wx=2344 wy=2586 rpm_l=74 rpm_r=95 queue_next=8 queue_n=16
+tick=364 phase=post_step ogm_version=262 x=2488.476074 y=2624.928467 heading=-173.385269 bx=2443.775635 by=2619.744873 wall_mm=169.858948 rect_mm=119.906532 cell61_log=0 psm_clear=1 active=1 idx=8 wx=2344 wy=2586 rpm_l=74 rpm_r=95 queue_next=8 queue_n=16
+tick=370 phase=pre_scan ogm_version=262 x=2475.154785 y=2623.128418 heading=-170.685303 bx=2430.748047 by=2615.844971 wall_mm=166.958649 rect_mm=117.433792 cell61_log=0 psm_clear=1 active=1 idx=9 wx=2312 wy=2536 rpm_l=0 rpm_r=0 queue_next=9 queue_n=16
+tick=370 phase=track ogm_version=263 x=2475.154785 y=2623.128418 heading=-170.685303 bx=2430.748047 by=2615.844971 wall_mm=166.958649 rect_mm=117.433792 cell61_log=64 psm_clear=0 active=1 idx=9 wx=2312 wy=2536 rpm_l=61 rpm_r=97 queue_next=9 queue_n=16
+tick=379 phase=track ogm_version=263 x=2451.447266 y=2618.315918 heading=-165.825363 bx=2407.817383 by=2607.296387 wall_mm=162.854309 rect_mm=115.290451 cell61_log=64 psm_clear=0 active=1 idx=9 wx=2312 wy=2536 rpm_l=61 rpm_r=97 queue_next=9 queue_n=16
+tick=379 phase=post_step ogm_version=263 x=2448.840332 y=2617.657471 heading=-165.285370 bx=2405.316162 by=2606.227295 wall_mm=162.491882 rect_mm=115.242714 cell61_log=64 psm_clear=0 active=1 idx=9 wx=2312 wy=2536 rpm_l=61 rpm_r=97 queue_next=9 queue_n=16
+tick=380 phase=pre_plan ogm_version=264 x=2448.840332 y=2617.657471 heading=-165.285370 bx=2405.316162 by=2606.227295 wall_mm=162.491882 rect_mm=115.242714 cell61_log=80 psm_clear=0 active=1 idx=9 wx=2312 wy=2536 rpm_l=0 rpm_r=0 queue_next=9 queue_n=16
+
+WALL + CELL
+Truth wall #14 from (2450,2450) to (3150,2450) mm. Wall #13 from (2450,1750) to (2450,2450) mm.
+Cell (61,61) bounds [2450,2500] x [2450,2500] mm and shares its lower edge with truth wall #14.
+At t=3.80 s, body centre=(2405.316162,2606.227295) mm; nearest wall point=(2450,2450), distance=162.491882 mm; nearest cell point=(2450,2500), distance=115.242714 mm.
+Example hit at t=3.80 s:
+tick=380 ogm_version_before=263 bin=275 raw_range_mm=170 truth_range_mm=170.096588 truth_x=2477.542725 truth_y=2450.000000 ogm_end_x=2478 ogm_end_y=2450 wall_id=14
