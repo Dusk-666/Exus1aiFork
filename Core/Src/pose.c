@@ -180,6 +180,17 @@ int pose_reanchor(const pose_t *fix)
     pose_unlock();
     return 0;
   }
+#if IMU_GAP_FILL
+  {
+    /* 【补帧】缺口未闭合时已确认角还会被补算改写，不能拿它对齐。 */
+    imu_gap_view_t gap;
+    imu_gap_live_view(&gap);
+    if (gap.open != 0U) {
+      pose_unlock();
+      return 0;
+    }
+  }
+#endif
   encoder_zero();
   s_head_off_deg = angle_wrap180_cc(fix->heading_deg - POSE_IMU_TO_NAV_DEG - sample.heading_deg);
   s_pose.x_mm = fix->x_mm;
@@ -193,6 +204,10 @@ int pose_reanchor(const pose_t *fix)
   pose_history_clear_locked();
   pose_history_push_locked(&s_pose);
   pose_unlock();
+#if IMU_GAP_FILL
+  /* 【补帧】显式重新对齐：解除"长缺口后地图航向不可信"的锁存。 */
+  imu_gap_live_request_realign();
+#endif
   return 1;
 }
 
@@ -206,6 +221,10 @@ void pose_update(uint32_t period_ms)
   float dr_mm;
   float heading_rad;
   float dtheta_deg;
+#if IMU_GAP_FILL
+  imu_gap_view_t gap;
+  float gap_motion_deg = 0.0f;
+#endif
   uint32_t period = (period_ms < POSE_MIN_PERIOD_MS) ? POSE_MIN_PERIOD_MS : period_ms;
 
   (void)encoder_sample(period, &d_left, &d_right);
@@ -242,6 +261,44 @@ void pose_update(uint32_t period_ms)
   s_pose.v_mm_s = ((dl_mm + dr_mm) * 0.5f) / dt_s;
 
   imu_get(&imu);
+#if IMU_GAP_FILL
+  imu_gap_live_view(&gap);
+  if (gap.open != 0U)
+  {
+    /* 【补帧】缺样段（读失败 / 饱和 / 无效值）：航向 = IMU 的短缺口预测
+     * （≤ 50 ms、三帧中值），否则保持最后确认角。绝不用轮差算航向。
+     * heading_src = 2：建图、去畸变查表和 ICP 都不接收这段位姿。
+     * Missing gyro samples: the heading is the IMU's short-gap prediction, or
+     * the last confirmed gyro angle; never the wheel difference. */
+    dtheta_deg = 0.0f;
+    if (s_resync_pending == 0U)
+    {
+      float gyro_nav = angle_wrap180_cc(gap.heading_deg + POSE_IMU_TO_NAV_DEG + s_head_off_deg);
+
+      dtheta_deg = angle_wrap180_cc(gyro_nav - s_pose.heading_deg);
+      s_pose.heading_deg = gyro_nav;
+    }
+    /* else: the offset is stale (wheel-bridged before the gap): hold. */
+    s_pose.heading_src = IMU_GAP_POSE_SRC;
+    /* w_dps reports the yaw rate the WHEELS measured, so the collision guard
+     * and the stop checks never take the prediction as a measurement.  This
+     * is reported motion only; it does not move the heading. */
+    gap_motion_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
+    /* The same health counters the baseline keeps for these samples. */
+    if ((imu.valid == 0U) || (imu.saturated != 0U))
+    {
+      if ((imu.valid != 0U) && (imu.saturated != 0U))
+      {
+        s_stats.gyro_saturated++;
+      }
+      else
+      {
+        s_stats.imu_missing++;
+      }
+    }
+  }
+  else
+#endif
   if ((imu.valid != 0U) && (imu.saturated == 0U) && (s_resync_pending != 0U))
   {
     dtheta_deg = ((dr_mm - dl_mm) / BOARD_TRACK_WIDTH_MM) * POSE_DEG_PER_RAD;
@@ -299,7 +356,11 @@ void pose_update(uint32_t period_ms)
   s_pose.x_mm += s_pose.v_mm_s * dt_s * cosf(heading_rad);
   s_pose.y_mm += s_pose.v_mm_s * dt_s * sinf(heading_rad);
 
+#if IMU_GAP_FILL
+  s_pose.w_dps = ((gap.open != 0U) ? gap_motion_deg : dtheta_deg) / dt_s;
+#else
   s_pose.w_dps = dtheta_deg / dt_s;
+#endif
   s_pose.stamp_ms = HAL_GetTick();
   s_pose.valid = 1U;
   pose_history_push_locked(&s_pose);
@@ -423,6 +484,20 @@ int pose_get_at(uint32_t stamp_ms, pose_t *out)
   }
   return 1;
 }
+
+#if IMU_GAP_FILL
+int pose_get_at_gap(uint32_t stamp_ms, pose_t *out)
+{
+  /* 【补帧】缺口内、或恢复点及之前采到的雷达束：不给位姿，该束不入图。
+   * 其余照旧走 pose_get_at()（它本身就拒绝 heading_src != 0 的历史点，
+   * 所以插值不会跨过缺口里 src = 2 的那几拍）。 */
+  if (imu_gap_live_beam_ok(stamp_ms) == 0U)
+  {
+    return 0;
+  }
+  return pose_get_at(stamp_ms, out);
+}
+#endif
 
 void pose_correct(float dx_mm, float dy_mm, float dtheta_deg)
 {

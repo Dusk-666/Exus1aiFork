@@ -1133,6 +1133,12 @@ static void imu_recovery_wait(uint32_t ms)
 static void imu_task(void *argument)
 {
   uint32_t last_recovery_ms = 0U;
+#if IMU_GAP_FILL
+  /* 【补帧】重新起步、取消（STOP）、清零（ZERO 先发 STOP）都结束上一段补偿。
+   * Read-only use of the existing STOP generation and run flag. */
+  uint32_t gap_stop_seen = nav_stop_snapshot();
+  uint8_t  gap_run_seen = nav_run_active;
+#endif
   (void)argument;
 
   dbg_task_started("imuAcq", 0U, APP_PRIO_IMU, APP_STK_IMU);
@@ -1143,6 +1149,15 @@ static void imu_task(void *argument)
      * task context so the bus mutex can be held across the transfer. */
     if (osSemaphoreAcquire(sem_imu, APP_IMU_WAIT_MS) == osOK)
     {
+#if IMU_GAP_FILL
+      if ((nav_stopped_since(gap_stop_seen) != 0U) ||
+          ((nav_run_active != 0U) && (gap_run_seen == 0U)))
+      {
+        imu_gap_live_end_segment();
+      }
+      gap_stop_seen = nav_stop_snapshot();
+      gap_run_seen = nav_run_active;
+#endif
       uint32_t began = osKernelGetTickCount();
       int result = imu_sample_once();
       uint32_t elapsed = osKernelGetTickCount() - began;
@@ -1300,15 +1315,27 @@ static void lidar_task(void *argument)
          * before arming the stream, so the frame matches the pose.  The cost is
          * measured into the 1 Hz MAP field; the plan budgets 150 us per block
          * and the first board session must confirm it. */
-        if (map_on != 0U && imu_ready() != 0U && p.heading_src == 0U)
+        /* 【补帧】开启时另加两道门：缺口未闭合 / 长缺口锁存时停写（检查在
+         * 取快照之后，快照里的束都早于这一刻）；逐束查位姿换成
+         * pose_get_at_gap，缺口内和恢复点及之前采到的束不入图。 */
+        if (map_on != 0U && imu_ready() != 0U && p.heading_src == 0U
+#if IMU_GAP_FILL
+            && imu_gap_live_map_ok() != 0U
+#endif
+           )
         {
           uint32_t t_map = DWT->CYCCNT;
 
           lidar_get_quality(map_qual);
           scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
                             map_dist, map_ret, &map_filter_stats);
+#if IMU_GAP_FILL
+          ogm_update_sliced_deskewed(&p, map_dist, guard_age, map_ret,
+                                     scan_ms, map_slice, 4U, pose_get_at_gap);
+#else
           ogm_update_sliced_deskewed(&p, map_dist, guard_age, map_ret,
                                      scan_ms, map_slice, 4U, pose_get_at);
+#endif
           map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
           if (nav_run_active && !recovering && imu_stale() == 0U) resume_save(&p, scan_ms);
