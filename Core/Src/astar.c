@@ -525,7 +525,7 @@ uint8_t astar_grid_relax_start(astar_grid_t *g, int32_t x_mm, int32_t y_mm)
   int32_t dc;
   int32_t dr;
   const ogm_window_t *w = ogm_get_window();
-  const int32_t clearance = (int32_t)ASTAR_INFLATE_OGM_CELLS - 1;
+  const int32_t clearance = 2;  /* OGM cells: 100 mm */
 
   if ((g == NULL) || (ogm_valid() == 0U) ||
       (astar_world_to_cell(g, x_mm, y_mm, &sc, &sr) == 0U))

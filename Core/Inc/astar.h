@@ -48,7 +48,7 @@
 #define ASTAR_MAX_CELLS            (ASTAR_MAX_SIDE * ASTAR_MAX_SIDE)
 
 /* Inflation radius, in 50 mm OGM cells: 3 cells = 150 mm. */
-#define ASTAR_INFLATE_OGM_CELLS    3U
+#define ASTAR_INFLATE_OGM_CELLS    5U
 
 /* Inner radius for hard blocking: 1 cell = 50 mm (true obstacle buffer). */
 #define ASTAR_INFLATE_INNER_CELLS  1U
