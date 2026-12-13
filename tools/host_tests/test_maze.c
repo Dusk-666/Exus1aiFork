@@ -1084,8 +1084,45 @@ static void test_guard_diag(void)
   check(sd.left_mm == 0U && sd.right_mm == 0U && sd.front_mm == 0U, "no echo -> 0");
 }
 
+static void test_start_escape(void)
+{
+  static ogm_image_t image;
+  image.cfg.window = (ogm_window_t){-1000, -1000, 40, 40};
+  image.version = 1U;
+  image.cells[20][24] = OGM_OCC_LOGODDS;
+  ogm_init();
+  check(ogm_restore(&image, &image.cfg), "escape: restore occupied-cell fixture");
+
+  pose_t pose = make_pose(40, 25, 0, 0, 0);
+  fill_scan(3000, 1, 0);
+  scan_dist[0] = 160;
+  check(maze_escape_speed_rpm(288) == 42 && maze_escape_speed_rpm(60) == 8,
+        "escape: RPM rounds down to stay within half cruise");
+  check(maze_escape_clear(&pose, -50, 1, scan_dist, scan_age, scan_ret),
+        "escape: straight reverse increases 115 mm clearance to 165 mm");
+  check(!maze_escape_clear(&pose, 50, 1, scan_dist, scan_age, scan_ret),
+        "escape: reject direction toward occupied cell");
+  scan_ret[180] = 0;
+  check(!maze_escape_clear(&pose, -50, 1, scan_dist, scan_age, scan_ret),
+        "escape: missing return in swept space cannot approve reverse");
+  scan_ret[180] = 1;
+  scan_age[180] = MAZE_SCAN_MAX_AGE_MS + 1U;
+  check(!maze_escape_clear(&pose, -50, 1, scan_dist, scan_age, scan_ret),
+        "escape: stale return cannot approve reverse");
+  scan_age[180] = 0;
+  scan_dist[180] = 110;
+  check(!maze_escape_clear(&pose, -50, 1, scan_dist, scan_age, scan_ret),
+        "escape: a rear obstacle aborts reverse");
+  scan_dist[180] = 3000;
+  pose.x_mm = 51;
+  check(!maze_escape_clear(&pose, -50, 1, scan_dist, scan_age, scan_ret),
+        "escape: refuse an initial footprint inside the motion margin");
+  ogm_forget();
+}
+
 int main(void)
 {
+  test_start_escape();
   test_motion();
   test_guard();
   test_guard_diag();

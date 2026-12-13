@@ -51,8 +51,14 @@
 #include "i2c_bus.h"
 #include "sensor_filter.h"
 #include "angle_wrap.h"
+#include "imu_gap.h"
 
 #include <string.h>
+
+#if IMU_GAP_FILL
+#include "FreeRTOS.h"
+#include "task.h"
+#endif
 
 /* Gyro Z filter: median-3 spike rejection + ZUPT bias tracking
  * (sensor_filter.h).  IMU task only; s_wheels_still is the Pose task's hint. */
@@ -102,6 +108,35 @@ static uint8_t  imu_present;
  * advanced by that sample (the true rate is unknown). Pose bridges with the wheels. */
 static volatile uint8_t  gz_saturated;
 static volatile uint8_t  reset_heading_req;
+
+#if IMU_GAP_FILL
+/* 【补帧】短缺口补偿状态（imu_gap.h）。只有 IMU 任务写；其他任务经
+ * imu_gap_live_*() 在短临界区里读快照。heading_deg 仍是"已确认角"：
+ * 预测值从不写进它，也从不写进三帧历史。 */
+static imu_gap_t         s_gap;
+static volatile uint8_t  s_gap_enabled;
+static volatile uint32_t s_gap_generation;
+static uint8_t s_trigger_known;
+static uint32_t s_last_valid_trigger;
+static volatile uint32_t s_trigger_sequence;
+static volatile uint8_t  s_gap_realign_req;   /* set by pose_reanchor() */
+
+/* IMU task, top of every sample attempt.  A pending zero must not let an
+ * old-frame prediction or fill survive; an explicit realignment clears the
+ * map latch. */
+static void imu_gap_service_requests(void)
+{
+  if (reset_heading_req != 0U)
+  {
+    imu_gap_end_segment(&s_gap);
+  }
+  if (s_gap_realign_req != 0U)
+  {
+    s_gap_realign_req = 0U;
+    imu_gap_restore_trust(&s_gap);
+  }
+}
+#endif
 
 uint32_t imu_diag_status;
 uint32_t imu_diag_err;
@@ -268,6 +303,10 @@ int imu_init(void)
     stats.recoveries = keep;
   }
 
+#if IMU_GAP_FILL
+  imu_gap_init(&s_gap);
+  s_trigger_known = 0U;
+#endif
   imu_present = 1U;
   return 0;
 }
@@ -299,6 +338,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   }
 
   stats.ticks++;
+#if IMU_GAP_FILL
+  s_trigger_sequence++;
+#endif
   if (app_rtos_imu_tick() != 0)
   {
     stats.skipped++;
@@ -314,7 +356,11 @@ void imu_reset_heading(void)
 /* ========================================================================== */
 /* task context                                                               */
 /* ========================================================================== */
+#if IMU_GAP_FILL
+static int imu_sample(uint8_t triggered)
+#else
 int imu_sample_once(void)
+#endif
 {
   uint8_t raw[14];
   int16_t axr;
@@ -328,6 +374,15 @@ int imu_sample_once(void)
     return -1;
   }
 
+#if IMU_GAP_FILL
+  /* Snapshot before I2C. TIM6 ticks during the transfer belong to later reads,
+   * and the sequence also advances when a semaphore release fails. */
+  uint32_t trigger = s_trigger_sequence;
+  uint32_t generation = s_gap_generation;
+  uint8_t enabled = s_gap_enabled;
+  if (enabled) { imu_gap_service_requests(); }
+#endif
+
   if (imu_rd(IMU_ACCEL_XOUT, raw, 14U) != 0)
   {
     /* Count once per sample. The task handles persistent failures after stop. */
@@ -339,6 +394,13 @@ int imu_sample_once(void)
     {
       fresh_samples = 0U;
     }
+#if IMU_GAP_FILL
+    /* 【补帧】读失败 = 缺样。只记缺口，不碰 last_ms / fresh_samples / stats。 */
+    if (enabled && generation == s_gap_generation)
+    {
+      imu_gap_on_miss(&s_gap, DWT->CYCCNT, HAL_GetTick(), SystemCoreClock);
+    }
+#endif
     return -2;
   }
 
@@ -374,6 +436,11 @@ int imu_sample_once(void)
   {
     reset_heading_req = 0U;
     heading_deg = 0.0f;
+#if IMU_GAP_FILL
+    /* 【补帧】清零在这一帧生效：航向重新定义、地图已随 ZERO 清掉。 */
+    imu_gap_new_frame(&s_gap);
+    s_trigger_known = 0U;
+#endif
   }
 
   /* A clipped sample says only "at least full scale": integrating it would
@@ -382,13 +449,45 @@ int imu_sample_once(void)
   {
     gz_saturated = 1U;
     stats.saturated++;
+#if IMU_GAP_FILL
+    /* 【补帧】饱和值 = 缺样（不入历史、不积分）。 */
+    if (enabled && generation == s_gap_generation)
+    {
+      imu_gap_on_miss(&s_gap, now, HAL_GetTick(), SystemCoreClock);
+    }
+#endif
   }
   else
   {
     gz_saturated = 0U;
     /* 航向积分：中值去尖峰 + 静止时零偏跟踪（gyro_filter_step），再乘真实 dt。
      * 结果归一到 (-180, 180]，否则长时间单向转会把角度越积越大。 */
-    heading_deg += gyro_filter_step(&s_gf, gzr, IMU_GYRO_SENS, s_wheels_still, dt) * dt;
+#if IMU_GAP_FILL
+    if (enabled && generation == s_gap_generation)
+    {
+      float rate = gyro_filter_step(&s_gf, gzr, IMU_GYRO_SENS, s_wheels_still, dt);
+      float fill = 0.0f;
+      uint32_t sample_ms = HAL_GetTick();
+
+      if (triggered && s_trigger_known && trigger - s_last_valid_trigger > 1U &&
+          !s_gap.missed)
+      {
+        imu_gap_on_miss(&s_gap, now, sample_ms, SystemCoreClock);
+      }
+      imu_gap_step_t step = imu_gap_on_sample(&s_gap, rate, now, sample_ms,
+                                              SystemCoreClock, &fill);
+      if (step != IMU_GAP_STEP_INVALID)
+      {
+        s_trigger_known = triggered;
+        s_last_valid_trigger = trigger;
+      }
+      heading_deg += (step == IMU_GAP_STEP_NORMAL) ? rate * dt : fill;
+    }
+    else
+#endif
+    {
+      heading_deg += gyro_filter_step(&s_gf, gzr, IMU_GYRO_SENS, s_wheels_still, dt) * dt;
+    }
     bias_gz = s_gf.bias_dps;
   }
   heading_deg = angle_wrap180_cc(heading_deg);   /* bounded; was a while loop */
@@ -409,6 +508,11 @@ int imu_sample_once(void)
   }
   return 0;
 }
+
+#if IMU_GAP_FILL
+int imu_sample_once(void) { return imu_sample(0U); }
+int imu_sample_triggered(void) { return imu_sample(1U); }
+#endif
 
 uint8_t imu_ready(void)
 {
@@ -465,3 +569,89 @@ void imu_get_filter(float *bias_dps, uint32_t *spikes, uint32_t *zupt_samples)
   if (spikes != NULL)       { *spikes = s_gf.spikes; }
   if (zupt_samples != NULL) { *zupt_samples = s_gf.zupt_samples; }
 }
+
+#if IMU_GAP_FILL
+/* ========================================================================== */
+/* 【补帧】readers of the gap state (imu_gap.h section 2)                      */
+/* ========================================================================== */
+/* Short, memory-only critical sections: a consistent copy of a few words
+ * against the higher-priority IMU task.  They nest inside pose_lock(). */
+uint8_t imu_gap_live_enabled(void) { return s_gap_enabled; }
+
+int imu_gap_live_set_enabled(uint8_t on)
+{
+  int accepted = 0;
+  taskENTER_CRITICAL();
+  /* Keep the map trust latch across a switch. Once a long gap invalidates
+   * the map, require the existing clear/realign operation first. */
+  if (on == s_gap_enabled)
+  {
+    accepted = 1;
+  }
+  else if (!s_gap.map_untrusted && !s_gap.missed)
+  {
+    s_gap_enabled = on;
+    s_gap_generation++;
+    imu_gap_init(&s_gap);
+    s_trigger_known = 0U;
+    accepted = 1;
+  }
+  taskEXIT_CRITICAL();
+  return accepted;
+}
+
+void imu_gap_live_view(imu_gap_view_t *out)
+{
+  if (out == NULL)
+  {
+    return;
+  }
+  taskENTER_CRITICAL();
+  /* While a zero is pending the old frame's prediction is withheld. */
+  imu_gap_view(&s_gap, heading_deg, (reset_heading_req == 0U) ? 1U : 0U,
+               DWT->CYCCNT, HAL_GetTick(), SystemCoreClock, out);
+  taskEXIT_CRITICAL();
+}
+
+uint8_t imu_gap_live_map_ok(void)
+{
+  uint8_t ok;
+
+  taskENTER_CRITICAL();
+  ok = imu_gap_map_ok(&s_gap, DWT->CYCCNT, HAL_GetTick(), SystemCoreClock);
+  taskEXIT_CRITICAL();
+  return ok;
+}
+
+uint8_t imu_gap_live_beam_ok(uint32_t stamp_ms)
+{
+  uint8_t ok;
+
+  taskENTER_CRITICAL();
+  ok = imu_gap_beam_ok(&s_gap, stamp_ms, DWT->CYCCNT, HAL_GetTick(), SystemCoreClock);
+  taskEXIT_CRITICAL();
+  return ok;
+}
+
+void imu_gap_live_end_segment(void)
+{
+  imu_gap_end_segment(&s_gap);
+  s_trigger_known = 0U;
+}
+
+void imu_gap_live_request_realign(void)
+{
+  s_gap_realign_req = 1U;
+}
+
+void imu_gap_live_stats(imu_gap_stats_t *out)
+{
+  if (out == NULL)
+  {
+    return;
+  }
+  taskENTER_CRITICAL();
+  *out = s_gap.stats;
+  taskEXIT_CRITICAL();
+}
+#endif /* IMU_GAP_FILL */

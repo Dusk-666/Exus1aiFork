@@ -61,6 +61,7 @@
 
 #include "lidar.h"
 #include "imu.h"
+#include "imu_gap.h"
 #include "telemetry.h"
 #include "wdg.h"
 #include "resume.h"
@@ -90,6 +91,7 @@
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern UART_HandleTypeDef huart2;   /* debug console, polled for 's' / 'g' */
@@ -253,7 +255,10 @@ static volatile uint8_t guard_bypass;
  * published as single aligned words (atomic on Cortex-M4). */
 static volatile uint32_t nav_pivot_holds;    /* PID task: pivots held for a stop */
 static volatile uint32_t cont_scale_pct = 100U; /* PathGen: continuous governor  */
+static volatile uint8_t nav_starting, escape_enabled, oled_rendering, oled_needs_settle;
 static volatile uint8_t  nav_run_active;     /* PathGen: a maze run is going    */
+
+uint8_t app_oled_refresh_paused(void) { return nav_starting || nav_run_active || oled_needs_settle; }
 static char maze_state_letter(uint8_t state);
 
 /* ---- STOP: a generation counter, not a consumable flag (REFACTOR A3) ------- *
@@ -304,6 +309,24 @@ static uint8_t nav_stopped_since(uint32_t snap)
  * before every emit and after every wait, so no horizon or leg can be sent
  * after a STOP that arrived while the planner was busy. */
 static uint32_t run_stop_snap;
+
+#define ESCAPE_APPROVAL_MS 50U
+#define ESCAPE_TIMEOUT_MS 2000U
+#define ESCAPE_SETTLE_WAIT_MS 500U
+typedef enum { ESCAPE_IDLE, ESCAPE_CHECK, ESCAPE_DRIVE, ESCAPE_DONE, ESCAPE_FAILED } escape_state_t;
+static volatile escape_state_t escape_state;
+static volatile uint32_t escape_started, escape_approved;
+static volatile int16_t escape_rpm;
+static pose_t escape_origin;
+
+static float escape_progress(const pose_t *pose, const pose_t *origin, int16_t rpm)
+{
+  float h = origin->heading_deg * (BOARD_PI_F / 180.0f);
+  float along = (pose->x_mm - origin->x_mm) * cosf(h) +
+                (pose->y_mm - origin->y_mm) * sinf(h);
+  return rpm > 0 ? along : -along;
+}
+
 
 static uint8_t run_stop_requested(void)
 {
@@ -480,6 +503,41 @@ static void guard_toggle_bypass(void)
 /* Overflow policy for Q_Cmd: overwrite the OLDEST command, because when a user
  * taps "go" twice the newest target is the one they mean
  * (CODING_STANDARDS 2.2).  The overwrite is counted, never silent. */
+static uint8_t feature_imu_enabled(void)
+{
+#if IMU_GAP_FILL
+  return imu_gap_live_enabled();
+#else
+  return 0U;
+#endif
+}
+
+static int feature_set(char feature, uint8_t on)
+{
+  int rc = BT_ERR_BUSY;
+  taskENTER_CRITICAL();
+  if (!nav_starting && !nav_run_active && !recovering && !oled_needs_settle)
+  {
+    if (feature == 'E')
+    {
+      escape_enabled = on;
+      rc = BT_OK;
+    }
+#if IMU_GAP_FILL
+    else if (imu_gap_live_set_enabled(on))
+    {
+      if (on) { icp_apply = 0U; }
+      rc = BT_OK;
+    }
+#endif
+  }
+  taskEXIT_CRITICAL();
+  dbg_printf("[feature] %c %u %s\r\n", feature,
+             (unsigned)(feature == 'E' ? escape_enabled : feature_imu_enabled()),
+             rc == BT_OK ? "ok" : "rejected");
+  return rc;
+}
+
 static int cmd_sink(const cmd_msg_t *msg)
 {
   uint32_t depth;
@@ -487,6 +545,11 @@ static int cmd_sink(const cmd_msg_t *msg)
   if (msg == NULL)
   {
     return BT_ERR_SYNTAX;
+  }
+
+  if (msg->type == CMD_TYPE_FEATURE)
+  {
+    return feature_set((char)msg->x_mm, (uint8_t)msg->y_mm);
   }
 
   /* The bypass toggle is applied here, in the BT RX task, not queued: it must
@@ -824,7 +887,12 @@ static void pid_motor_task(void *argument)
     }
 
     /* ---- bench burst: open-loop drive, wheels off the ground -------------- */
-    if (recovering) { bench_duty_l=0; bench_duty_r=0; brk_req=0; }
+    if (recovering || escape_state == ESCAPE_CHECK || escape_state == ESCAPE_DRIVE)
+    {
+      bench_duty_l = bench_duty_r = 0;
+      brk_req = 0U;
+      if (brk_phase) { brk_phase = 0U; motor_stop(); }
+    }
     if (((bench_duty_l != 0) || (bench_duty_r != 0)) &&
         ((int32_t)(bench_deadline_ms - HAL_GetTick()) > 0))
     {
@@ -959,7 +1027,58 @@ static void pid_motor_task(void *argument)
         }
       }
 
-      if (have_wp != 0U)
+      if (escape_state == ESCAPE_CHECK || escape_state == ESCAPE_DRIVE)
+      {
+        /* Only PID owns PWM. A STOP or new command invalidates this action
+         * before any output, independently of the waypoint stream. */
+        have_wp = 0U;
+        uint32_t escape_now = HAL_GetTick();
+        if (nav_stopped_since(run_stop_snap) || osMessageQueueGetCount(q_cmd) ||
+#if IMU_GAP_FILL
+            (imu_gap_live_enabled() && !imu_gap_live_map_ok()) ||
+#endif
+            !pose.valid || pose.heading_src || imu_stale() ||
+            escape_now - pose.stamp_ms > 30U || escape_now - escape_started >= ESCAPE_TIMEOUT_MS)
+        {
+          escape_state = ESCAPE_FAILED;
+        }
+        if (escape_state == ESCAPE_DRIVE)
+        {
+          if (escape_now - escape_approved > ESCAPE_APPROVAL_MS ||
+              abs(escape_rpm) > maze_escape_speed_rpm(path_get_v_max()) ||
+              fabsf(angle_wrap180_oc(pose.heading_deg - escape_origin.heading_deg)) > 3.0f ||
+              fabsf(pose.w_dps) > MAZE_STOPPED_DPS)
+          {
+            escape_state = ESCAPE_FAILED;
+          }
+          else
+          {
+            float progress = escape_progress(&pose, &escape_origin, escape_rpm);
+            float dx = pose.x_mm - escape_origin.x_mm;
+            float dy = pose.y_mm - escape_origin.y_mm;
+            if (progress < -5.0f || dx * dx + dy * dy > progress * progress + 25.0f)
+            {
+              escape_state = ESCAPE_FAILED;
+            }
+            else if (progress >= MAZE_ESCAPE_TRAVEL_MM)
+            {
+              escape_state = ESCAPE_DONE;
+            }
+          }
+        }
+        if (escape_state == ESCAPE_DRIVE)
+        {
+          motor_set_target_rpm(escape_rpm, escape_rpm);
+          motor_update(encoder_left_rpm(), encoder_right_rpm());
+          stopped = 0U;
+        }
+        else
+        {
+          motor_stop();
+          stopped = 1U;
+        }
+      }
+      else if (have_wp != 0U)
       {
         int16_t rpm_l = 0;
         int16_t rpm_r = 0;
@@ -1133,6 +1252,12 @@ static void imu_recovery_wait(uint32_t ms)
 static void imu_task(void *argument)
 {
   uint32_t last_recovery_ms = 0U;
+#if IMU_GAP_FILL
+  /* 【补帧】重新起步、取消（STOP）、清零（ZERO 先发 STOP）都结束上一段补偿。
+   * Read-only use of the existing STOP generation and run flag. */
+  uint32_t gap_stop_seen = nav_stop_snapshot();
+  uint8_t  gap_run_seen = nav_run_active;
+#endif
   (void)argument;
 
   dbg_task_started("imuAcq", 0U, APP_PRIO_IMU, APP_STK_IMU);
@@ -1143,8 +1268,21 @@ static void imu_task(void *argument)
      * task context so the bus mutex can be held across the transfer. */
     if (osSemaphoreAcquire(sem_imu, APP_IMU_WAIT_MS) == osOK)
     {
+#if IMU_GAP_FILL
+      if ((nav_stopped_since(gap_stop_seen) != 0U) ||
+          ((nav_run_active != 0U) && (gap_run_seen == 0U)))
+      {
+        imu_gap_live_end_segment();
+      }
+      gap_stop_seen = nav_stop_snapshot();
+      gap_run_seen = nav_run_active;
+#endif
       uint32_t began = osKernelGetTickCount();
+#if IMU_GAP_FILL
+      int result = imu_sample_triggered();
+#else
       int result = imu_sample_once();
+#endif
       uint32_t elapsed = osKernelGetTickCount() - began;
       uint32_t now = HAL_GetTick();
 
@@ -1219,6 +1357,61 @@ static void pose_task(void *argument)
 /* ========================================================================== */
 /* Task 4: LiDAR processing (event: Q_Lidar)                                  */
 /* ========================================================================== */
+static void escape_check_scan(const pose_t *pose, uint32_t scan_ms, uint8_t guard_on)
+{
+  escape_state_t state = escape_state;
+  uint32_t started = escape_started;
+  int16_t rpm = state == ESCAPE_CHECK ? maze_escape_speed_rpm(path_get_v_max()) : escape_rpm;
+  int16_t approved = 0;
+  float v, w;
+  maze_motion_from_rpm(rpm, rpm, &v, &w);
+  float speed = fmaxf(fabsf(v), fabsf(pose->v_mm_s));
+  float coast = speed * ((float)ESCAPE_APPROVAL_MS + APP_PERIOD_FAST_MS) / 1000.0f +
+                speed * speed / (2.0f * MAZE_GUARD_BRAKE_MM_S2);
+  if (rpm &&
+#if IMU_GAP_FILL
+      (!imu_gap_live_enabled() || imu_gap_live_map_ok()) &&
+#endif
+      pose->valid && !pose->heading_src && scan_ms - pose->stamp_ms <= 30U && !imu_stale() &&
+      fabsf(pose->w_dps) <= MAZE_STOPPED_DPS &&
+      (state != ESCAPE_CHECK || fabsf(pose->v_mm_s) <= MAZE_STOPPED_MM_S))
+  {
+    unsigned choices = state == ESCAPE_CHECK ? 2U : 1U;
+    for (unsigned trial = 0; trial < choices; ++trial, rpm = -rpm)
+    {
+      float sign = rpm > 0 ? 1.0f : -1.0f;
+      float remaining = state == ESCAPE_CHECK ? MAZE_ESCAPE_TRAVEL_MM :
+                        fmaxf(0.0f, MAZE_ESCAPE_TRAVEL_MM - escape_progress(pose, &escape_origin, rpm));
+      if (maze_escape_clear(pose, sign * (remaining + coast), state == ESCAPE_CHECK,
+                            guard_dist, guard_age, guard_ret) &&
+          (state != ESCAPE_CHECK ||
+           maze_escape_clear(pose, sign * remaining, 1U, guard_dist, guard_age, guard_ret)) &&
+          (!guard_on || maze_guard_evaluate(pose, sign * fabsf(v), 0.0f,
+            guard_dist, guard_age, guard_ret, scan_ms) == LIDAR_GUARD_ALLOW))
+      {
+        approved = rpm;
+        break;
+      }
+    }
+  }
+  taskENTER_CRITICAL();
+  if (escape_state == state && escape_started == started && !nav_stopped_since(run_stop_snap) &&
+      HAL_GetTick() - scan_ms <= ESCAPE_APPROVAL_MS)
+  {
+    if (approved)
+    {
+      escape_rpm = approved;
+      escape_approved = scan_ms;
+      escape_state = ESCAPE_DRIVE;
+    }
+    else if (state == ESCAPE_DRIVE)
+    {
+      escape_state = ESCAPE_FAILED;
+    }
+  }
+  taskEXIT_CRITICAL();
+}
+
 static void lidar_task(void *argument)
 {
   lidar_block_desc_t desc;
@@ -1300,21 +1493,35 @@ static void lidar_task(void *argument)
          * before arming the stream, so the frame matches the pose.  The cost is
          * measured into the 1 Hz MAP field; the plan budgets 150 us per block
          * and the first board session must confirm it. */
-        if (map_on != 0U && imu_ready() != 0U && p.heading_src == 0U)
+        /* 【补帧】开启时另加两道门：缺口未闭合 / 长缺口锁存时停写（检查在
+         * 取快照之后，快照里的束都早于这一刻）；逐束查位姿换成
+         * pose_get_at_gap，缺口内和恢复点及之前采到的束不入图。 */
+        if (map_on != 0U && imu_ready() != 0U && p.heading_src == 0U
+#if IMU_GAP_FILL
+            && (!imu_gap_live_enabled() || imu_gap_live_map_ok() != 0U)
+#endif
+           )
         {
           uint32_t t_map = DWT->CYCCNT;
 
           lidar_get_quality(map_qual);
           scan_filter_apply(guard_dist, guard_age, guard_ret, map_qual,
                             map_dist, map_ret, &map_filter_stats);
+#if IMU_GAP_FILL
+          ogm_update_sliced_deskewed(&p, map_dist, guard_age, map_ret,
+                                     scan_ms, map_slice, 4U,
+                                     imu_gap_live_enabled() ? pose_get_at_gap : pose_get_at);
+#else
           ogm_update_sliced_deskewed(&p, map_dist, guard_age, map_ret,
                                      scan_ms, map_slice, 4U, pose_get_at);
+#endif
           map_slice = (uint8_t)((map_slice + 1U) & 3U);
           ogm_note_update_us(cyc_to_us(DWT->CYCCNT - t_map));
           if (nav_run_active && !recovering && imu_stale() == 0U) resume_save(&p, scan_ms);
         }
 
-        if (guard_on != 0U)
+        uint8_t escaping = escape_state == ESCAPE_CHECK || escape_state == ESCAPE_DRIVE;
+        if (guard_on != 0U && !escaping)
         {
           float v=guard_req_v_mm_s, w=guard_req_w_dps;
           uint8_t probe=first_gate;
@@ -1323,6 +1530,11 @@ static void lidar_task(void *argument)
           int32_t verdict=maze_guard_evaluate(&p,v,w,guard_dist,guard_age,guard_ret,stamp);
           if (probe) { first_result=verdict; first_stamp=stamp; first_ready=1; }
           maze_note_guard_us(cyc_to_us(DWT->CYCCNT - t_guard));
+        }
+
+        if (st == osOK && escaping)
+        {
+          escape_check_scan(&p, scan_ms, guard_on);
         }
 
         /* Left / right / front wall distance for the field log, from the same
@@ -1526,6 +1738,7 @@ static void maze_run_continuous(void)
   uint32_t progress_ms = HAL_GetTick();
   uint32_t calm_ms = HAL_GetTick();
   uint32_t waited_ms = 0U;
+  uint8_t escape_attempted = 0U;
   float    anchor_x;
   float    anchor_y;
   uint32_t scale_pct = recovering ? 30U : 100U;
@@ -1572,7 +1785,28 @@ static void maze_run_continuous(void)
       return;
     }
 
+    if (escape_state == ESCAPE_CHECK || escape_state == ESCAPE_DRIVE)
+    {
+      osDelay(APP_PERIOD_FAST_MS);
+      continue;
+    }
     pose_get(&pose);
+    if (escape_state == ESCAPE_DONE || escape_state == ESCAPE_FAILED)
+    {
+      if (fabsf(pose.v_mm_s) > MAZE_STOPPED_MM_S || fabsf(pose.w_dps) > MAZE_STOPPED_DPS)
+      {
+        if (HAL_GetTick() - escape_started >= ESCAPE_TIMEOUT_MS + ESCAPE_SETTLE_WAIT_MS)
+        {
+          maze_stop(MAZE_STATE_NO_PATH);
+          dbg_printf("[escape] chassis did not settle\r\n");
+          return;
+        }
+        osDelay(APP_PERIOD_FAST_MS);
+        continue;
+      }
+      dbg_printf("[escape] %s\r\n", escape_state == ESCAPE_DONE ? "complete" : "stopped");
+      escape_state = ESCAPE_IDLE;
+    }
 
     /* 3. Plan, measured.  This is the number B7 asks for (A* < 20 ms). */
     t0 = DWT->CYCCNT;
@@ -1610,6 +1844,29 @@ static void maze_run_continuous(void)
 
       case MAZE_CONT_NO_PATH:
         maze_cont_halt();
+        if (escape_enabled && info.why == MAZE_WHY_START_BLOCKED && nopath && !escape_attempted && !recovering)
+        {
+          int16_t left, right;
+          motor_get_output(&left, &right);
+          if (left == 0 && right == 0 && pose.valid && !pose.heading_src &&
+              fabsf(pose.v_mm_s) <= MAZE_STOPPED_MM_S && fabsf(pose.w_dps) <= MAZE_STOPPED_DPS)
+          {
+            taskENTER_CRITICAL();
+            if (!nav_stopped_since(run_stop_snap))
+            {
+              escape_origin = pose;
+              escape_started = HAL_GetTick();
+              escape_state = ESCAPE_CHECK;
+              escape_attempted = 1U;
+            }
+            taskEXIT_CRITICAL();
+            if (escape_attempted)
+            {
+              dbg_printf("[escape] checking straight exit\r\n");
+              continue;
+            }
+          }
+        }
         if (nopath == 0U)
         {
           cont_print_noroute("first", 1U, &info);
@@ -1650,6 +1907,7 @@ static void maze_run_continuous(void)
 
       case MAZE_CONT_DRIVE:
       default:
+        escape_attempted = 0U;
         waited_ms = 0U;
         if ((info.changed != 0U) ||
             (osMessageQueueGetCount(q_path) < (uint32_t)MAZE_CONT_REFILL_AT))
@@ -1821,6 +2079,22 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
   uint16_t goal_col;
   uint16_t goal_row;
 
+  nav_starting = 1U;
+  /* PathGen yields while the bounded OLED refresh returns. This happens
+   * before any motion is admitted, and leaves the motor and IMU tasks free. */
+  uint32_t display_wait_started = HAL_GetTick();
+  while (oled_rendering && !nav_stopped_since(stop_snap))
+  {
+    if (HAL_GetTick() - display_wait_started >= APP_PERIOD_SLOW_MS * 2U)
+    {
+      nav_starting = 0U;
+      maze_stop(MAZE_STATE_ERROR);
+      dbg_printf("[maze] run failed: OLED transaction did not finish\r\n");
+      return;
+    }
+    osDelay(1U);
+  }
+  if (nav_stopped_since(stop_snap)) { nav_starting = 0U; return; }
   run_stop_snap = stop_snap;
   (void)osEventFlagsClear(evt_nav, APP_NAV_EVT_BLOCKED | APP_NAV_EVT_PATH_DONE |
                                    APP_NAV_EVT_STOP);
@@ -1856,6 +2130,8 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
     if (!im) resume_arm(&config,field.goal);
     guard_block_reported = 0U;
     nav_run_active = 1U;
+    oled_needs_settle = 1U;
+    nav_starting = 0U;
     ogm_stream_arm(1U);
     maze_guard_arm((guard_bypass == 0U) ? 1U : 0U);
     taskEXIT_CRITICAL();
@@ -1873,12 +2149,14 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
 done:
   taskENTER_CRITICAL();
   resume_cancel();
+  escape_state = ESCAPE_IDLE;
   maze_cont_halt();
   ogm_stream_arm(0U);
   maze_guard_arm(0U);
   guard_req_v_mm_s = 0.0f;
   guard_req_w_dps = 0.0f;
   nav_run_active = 0U;
+  nav_starting = 0U;
   taskEXIT_CRITICAL();
 }
 
@@ -2060,7 +2338,9 @@ static void console_poll(void)
   {
     /* ICP correction on/off.  Off (SHADOW) is the default: matched and
      * reported, the pose is not touched.  Toggle between runs, not during. */
-    icp_apply = (icp_apply != 0U) ? 0U : 1U;
+    taskENTER_CRITICAL();
+    icp_apply = (icp_apply == 0U && !feature_imu_enabled()) ? 1U : 0U;
+    taskEXIT_CRITICAL();
     icp_reset_req = 1U;   /* start a fresh chain in the new mode */
     dbg_printf("[icp] %s\r\n", (icp_apply != 0U)
                ? "APPLY: ICP corrects the pose (pose_correct)"
@@ -2332,7 +2612,9 @@ static void bt_tx_task(void *argument)
                            ((s.saturated != 0U) ? 0x02U : 0U) |
                            ((pp.heading_src != 0U) ? 0x04U : 0U) |
                            ((maze_guard_armed() != 0U) ? 0x08U : 0U) |
-                           ((nav_run_active != 0U) ? 0x10U : 0U));
+                           ((nav_run_active != 0U) ? 0x10U : 0U) |
+                           (escape_enabled ? 0x20U : 0U) |
+                           (feature_imu_enabled() ? 0x40U : 0U) | 0x80U);
       nv.guard = (int8_t)mzs.guard_result;
       nv.plan_us = (uint16_t)((cont_plan_us_last > 65535U) ? 65535U : cont_plan_us_last);
       nv.plan_us_max = (uint16_t)((cont_plan_us_max > 65535U) ? 65535U : cont_plan_us_max);
@@ -2672,6 +2954,8 @@ static void status_line_1hz(void)
  * deadline. */
 #define UI_PAGE_STATUS   0U
 #define UI_PAGE_CONFIG   1U
+#define UI_PAGE_FEATURES 2U
+static uint8_t ui_feature_selected;
 #define UI_PUSH_MAX_PAGES 3U
 
 static menu_t  ui_menu;
@@ -2831,9 +3115,36 @@ static void ui_handle_buttons(void)
 
   while (buttons_pop(&key, &ev) != 0U)
   {
-    if (ui_page == UI_PAGE_CONFIG)
+    if (ui_page != UI_PAGE_STATUS && (nav_starting || nav_run_active || recovering))
+    {
+      ui_leave_config();
+    }
+    if (ui_page == UI_PAGE_FEATURES && ev != BTN_EV_DOWN) { continue; }
+    if (ui_page == UI_PAGE_FEATURES)
+    {
+      if (key == BTN_PREV || key == BTN_NEXT) { ui_feature_selected ^= 1U; }
+      else if (key == BTN_SEL)
+      {
+        if (ui_feature_selected)
+        {
+          (void)feature_set('I', !feature_imu_enabled());
+        }
+        else
+        {
+          (void)feature_set('E', !escape_enabled);
+        }
+      }
+      else if (key == BTN_OK) { ui_leave_config(); }
+    }
+    else if (ui_page == UI_PAGE_CONFIG)
     {
       menu_key(&ui_menu, key, ev);
+    }
+    else if (key == BTN_NEXT && ev == BTN_EV_DOWN && !nav_run_active && !nav_starting)
+    {
+      ui_page = UI_PAGE_FEATURES;
+      ui_feature_selected = 0U;
+      ui_invalidate();
     }
     else if ((key == BTN_OK) && (ev == BTN_EV_LONG))
     {
@@ -2920,13 +3231,45 @@ static void oled_task(void *argument)
     /* The editor is a setup screen: while a maze run is armed, SEL means "next
      * field" instead of "stop", so a running car must never sit behind a menu.
      * A run started over Bluetooth therefore closes the editor immediately. */
-    if ((ui_page == UI_PAGE_CONFIG) && (maze_guard_armed() != 0U))
+    if (ui_page != UI_PAGE_STATUS && (nav_starting || nav_run_active))
     {
       dbg_printf("[ui] a run started - leaving the config page\r\n");
       ui_leave_config();
     }
 
-    if (ui_page == UI_PAGE_CONFIG)
+    pose_get(&p);
+    int16_t pwm_left, pwm_right;
+    motor_get_output(&pwm_left, &pwm_right);
+    taskENTER_CRITICAL();
+    if (oled_needs_settle && !nav_starting && !nav_run_active && pwm_left == 0 && pwm_right == 0 &&
+        p.valid && HAL_GetTick() - p.stamp_ms <= 30U &&
+        fabsf(p.v_mm_s) <= MAZE_STOPPED_MM_S && fabsf(p.w_dps) <= MAZE_STOPPED_DPS)
+    {
+      oled_needs_settle = 0U;
+    }
+    oled_rendering = !app_oled_refresh_paused() && !recovering;
+    taskEXIT_CRITICAL();
+
+    if (!oled_rendering)
+    {
+      /* Keep the key poll and diagnostics alive while the panel is frozen. */
+    }
+    else if (ui_page == UI_PAGE_FEATURES)
+    {
+      for (unsigned row = 0; row < MENU_LINES; ++row)
+      {
+        memset(ui_menu.line[row], ' ', MENU_LINE_LEN);
+        ui_menu.line[row][MENU_LINE_LEN] = '\0';
+      }
+      memcpy(ui_menu.line[0], "FEATURES", 8);
+      memcpy(ui_menu.line[1], ui_feature_selected ? " Escape " : ">Escape ", 8);
+      memcpy(ui_menu.line[2], ui_feature_selected ? ">IMU fill " : " IMU fill ", 10);
+      memcpy(ui_menu.line[1] + 8, escape_enabled ? "ON " : "OFF", 3);
+      memcpy(ui_menu.line[2] + 10, feature_imu_enabled() ? "ON " : "OFF", 3);
+      memcpy(ui_menu.line[7], "K3=SET K4=BACK", 14);
+      ui_panel_push();
+    }
+    else if (ui_page == UI_PAGE_CONFIG)
     {
       menu_render(&ui_menu);
       ui_panel_push();
@@ -2939,7 +3282,7 @@ static void oled_task(void *argument)
 
       /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
        * content must be a status screen and not a live trace. */
-      oled_row(0U, "NAV v0.5 MZ%c >CFG", maze_state_letter(mz.state));
+      oled_row(0U, "NAV %c NEXT=EXTRAS", maze_state_letter(mz.state));
       oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
       oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
                (unsigned long)osMessageQueueGetCount(q_path));
@@ -2948,7 +3291,7 @@ static void oled_task(void *argument)
                (unsigned)ui_config_get()->cell_mm);
       oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
       oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
-      oled_row(6U, "H src %s", (p.heading_src == 0U) ? "gyro" : "wheel");
+      oled_row(6U, "H src %s", p.heading_src == 2U ? "gap" : (p.heading_src == 0U ? "gyro" : "wheel"));
       oled_row(7U, "OK=GO SEL=STOP ^HOME");
 
       if (ui_status_dirty != 0U)
@@ -2968,6 +3311,7 @@ static void oled_task(void *argument)
       }
     }
 
+    oled_rendering = 0U;
     slot++;
 
     if ((slot % (APP_STATUS_PERIOD_MS / APP_PERIOD_SLOW_MS)) == 0U)

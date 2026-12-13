@@ -253,6 +253,15 @@ function updateDom() {
   }
   const nav = S.nav || {};
   updateNav(nav);
+  const features = S.features || {};
+  const featureRunning = S.sim ? S.run_state === "running" : !!(nav.flags & 0x10);
+  for (const [id, value] of [["feature-escape", features.escape], ["feature-imu", features.imu]]) {
+    const input = $(id);
+    input.checked = !!value;
+    input.disabled = !features.available || featureRunning || !S.bench || !S.link_up || S.seq_busy;
+  }
+  $("feature-hint").textContent = !features.available ? "等待车端状态或固件暂不支持" :
+    featureRunning ? "行驶中只能查看" : "停稳后可设置，重启后关闭";
   updateLog();
 
   $("loc-pose").textContent = `${p.x.toFixed(0)}, ${p.y.toFixed(0)} mm`;
@@ -536,6 +545,12 @@ function checkCmd(text) {
     if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
     return { err: "U 的写法：U 0（防撞门）或 U 1（旁路模式）" };
   }
+  if (k === "X") {
+    if (p.length === 3 && ["E", "I"].includes(p[1]) && ["0", "1"].includes(p[2])) {
+      return { line: p.join(" ") };
+    }
+    return { err: "X E 0/1 设置脱困，X I 0/1 设置 IMU 补帧" };
+  }
   if (k === "V") {
     if (p.length === 1) return { line: "V" };
     if (p.length === 2 && /^\d+$/.test(p[1])) {
@@ -609,6 +624,15 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ---- cruise speed (settings card) ---------------------------------------------
+for (const [id, code] of [["feature-escape", "E"], ["feature-imu", "I"]]) {
+  $(id).addEventListener("change", async (event) => {
+    const on = event.target.checked;
+    event.target.checked = !on;
+    event.target.disabled = true;
+    await cmd("raw", { text: "X " + code + " " + (on ? "1" : "0") });
+  });
+}
+
 const spdIn = $("spd-in"), spdRange = $("spd-range");
 let spdTouched = false;            // the user is editing: do not overwrite with the car's value
 let spdPending = null;             // value sent, waiting for the car's [speed] line

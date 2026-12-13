@@ -26,6 +26,8 @@
 
 #include <stdint.h>
 
+#include "imu_gap.h"
+
 typedef struct
 {
   float    x_mm;          /* + right                                        */
@@ -34,7 +36,8 @@ typedef struct
   float    v_mm_s;        /* forward speed of the wheel midpoint             */
   float    w_dps;         /* yaw rate                                        */
   uint32_t stamp_ms;      /* HAL_GetTick() of the last update                */
-  uint8_t  heading_src;   /* 0 = gyro, 1 = wheel odometry (fallback)          */
+  uint8_t  heading_src;   /* 0 = gyro, 1 = wheel odometry (fallback),
+                           * 2 = IMU gap (IMU_GAP_FILL builds only)          */
   uint8_t  valid;         /* at least one update has happened                */
 } pose_t;
 
@@ -65,6 +68,14 @@ void pose_get(pose_t *out);
 /* Interpolate a recent gyro-referenced pose at an acquisition timestamp.
  * Returns 0 when history is missing, too widely spaced, or wheel-only. */
 int pose_get_at(uint32_t stamp_ms, pose_t *out);
+
+#if IMU_GAP_FILL
+/* pose_get_at() for the map feed while gap compensation is built in: also 0
+ * for a beam inside an open IMU gap or acquired at/before the point where the
+ * last gap closed (imu_gap_live_beam_ok).  Same signature as pose_get_at(), so
+ * it plugs into ogm_update_sliced_deskewed() unchanged. */
+int pose_get_at_gap(uint32_t stamp_ms, pose_t *out);
+#endif
 
 /* Define the current position as the origin (same orientation). */
 void pose_reset(void);

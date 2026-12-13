@@ -18,6 +18,7 @@ static const char *type_name(uint8_t t)
     case CMD_TYPE_MAZE:  return "MAZE";
     case CMD_TYPE_BYPASS: return "BYPASS";
     case CMD_TYPE_SPEED: return "SPEED";
+    case CMD_TYPE_FEATURE: return "FEATURE";
     default:             return "?";
   }
 }
@@ -36,16 +37,9 @@ static void expect_ok(const char *line, cmd_type_t type, int x, int y)
     failures++;
     return;
   }
-  /* GO carries millimetres, MAZE carries a cell (col, row), BYPASS / PLANNER
-   * carry a value: all must match.  STOP / QUERY / ZERO carry no payload and
-   * must leave x_mm / y_mm at 0. */
+  /* Compare the full command payload, including zeroes on bare commands. */
   if ((m.type != (uint8_t)type) ||
-      (((type == CMD_TYPE_MAZE) ||
-        (type == CMD_TYPE_BYPASS) || (type == CMD_TYPE_SPEED)) &&
-       (m.x_mm != x || m.y_mm != y)) ||
-      ((type != CMD_TYPE_MAZE) &&
-       (type != CMD_TYPE_BYPASS) && (type != CMD_TYPE_SPEED) &&
-       (m.x_mm != 0 || m.y_mm != 0)))
+      m.x_mm != x || m.y_mm != y)
   {
     printf("FAIL  %-28s expected %s %d %d, got %s %d %d\n", line,
            type_name((uint8_t)type), x, y, type_name(m.type), m.x_mm, m.y_mm);
@@ -97,6 +91,11 @@ static void show(const char *s)
 int main(void)
 {
   /* ---- accepted -------------------------------------------------------- */
+  expect_ok("X E 1", CMD_TYPE_FEATURE, 'E', 1);
+  expect_ok("x i 0\r\n", CMD_TYPE_FEATURE, 'I', 0);
+  expect_err("X E 2", BT_ERR_SYNTAX);
+  expect_err("X F 1", BT_ERR_SYNTAX);
+  expect_err("X I 1 0", BT_ERR_SYNTAX);
   expect_ok("S", CMD_TYPE_STOP, 0, 0);
   expect_ok("s\n", CMD_TYPE_STOP, 0, 0);
   expect_ok("S \r\n", CMD_TYPE_STOP, 0, 0);

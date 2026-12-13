@@ -928,6 +928,118 @@ void maze_motion_from_rpm(int16_t rpm_l, int16_t rpm_r,
            / BOARD_TRACK_WIDTH_MM * (float)MAZE_DEG_PER_RAD;
 }
 
+int16_t maze_escape_speed_rpm(float cruise_mm_s)
+{
+  return (int16_t)floorf(0.5f * cruise_mm_s * 60.0f /
+                         (BOARD_PI_F * BOARD_WHEEL_DIAMETER_MM));
+}
+
+/* Distance to the far intersection of a ray with an axle-frame circle. */
+static float escape_ray_circle(float ux, float uy, float center, float radius)
+{
+  float cross = uy * center;
+  float d2 = radius * radius - cross * cross;
+  return d2 >= 0.0f ? fmaxf(0.0f, ux * center + sqrtf(d2)) : 0.0f;
+}
+
+uint8_t maze_escape_clear(const pose_t *pose, float travel_mm, uint8_t require_exit,
+                          const uint16_t *dist, const uint32_t *age, const uint8_t *returns)
+{
+  if (!pose->valid || !ogm_valid() || !isfinite(pose->x_mm) ||
+      !isfinite(pose->y_mm) || !isfinite(pose->heading_deg) || !isfinite(travel_mm))
+  {
+    return 0U;
+  }
+
+  /* Include margin for pose drift, 1-degree bin width and discretisation. */
+  const float radius = MAZE_BODY_RADIUS_MM + 10.0f;
+  const float offset = MAZE_CENTER_FORWARD_MM;
+  const ogm_window_t *win = ogm_get_window();
+  float heading = pose->heading_deg * (float)MAZE_RAD_PER_DEG;
+  float ux = cosf(heading), uy = sinf(heading);
+  float ax = pose->x_mm + offset * ux - win->min_x_mm;
+  float ay = pose->y_mm + offset * uy - win->min_y_mm;
+  float bx = ax + travel_mm * ux, by = ay + travel_mm * uy;
+  float margin = PSM_WALL_MM;
+  int c0 = (int)floorf((fminf(ax, bx) - margin) / OGM_RES_MM);
+  int c1 = (int)floorf((fmaxf(ax, bx) + margin) / OGM_RES_MM);
+  int r0 = (int)floorf((fminf(ay, by) - margin) / OGM_RES_MM);
+  int r1 = (int)floorf((fmaxf(ay, by) + margin) / OGM_RES_MM);
+  uint8_t moving_away = 0U;
+
+  if (c0 < 0 || r0 < 0 || c1 >= win->cols || r1 >= win->rows)
+  {
+    return 0U;
+  }
+
+  for (int r = r0; r <= r1; ++r)
+  {
+    const int8_t *cells = ogm_row((uint16_t)r);
+    for (int c = c0; c <= c1; ++c)
+    {
+      if (cells[c] < OGM_OCC_LOGODDS) { continue; }
+      float min_x = (float)(c * OGM_RES_MM), min_y = (float)(r * OGM_RES_MM);
+      float max_x = min_x + OGM_RES_MM, max_y = min_y + OGM_RES_MM;
+      float dx = ax - fminf(fmaxf(ax, min_x), max_x);
+      float dy = ay - fminf(fmaxf(ay, min_y), max_y);
+      float start_d2 = dx * dx + dy * dy;
+      if (start_d2 < radius * radius) { return 0U; }
+      if (start_d2 < margin * margin)
+      {
+        /* Distance to a rectangle is convex along a line. A positive
+         * derivative at the start means it increases along this action. */
+        if ((dx * ux + dy * uy) * travel_mm <= 0.0f) { return 0U; }
+        moving_away = 1U;
+      }
+      else
+      {
+        /* With 5 mm samples, add half a step to cover the gaps. */
+        unsigned steps = 1U + (unsigned)(fabsf(travel_mm) / 5.0f);
+        for (unsigned i = 0; i <= steps; ++i)
+        {
+          float x = ax + (bx - ax) * (float)i / (float)steps;
+          float y = ay + (by - ay) * (float)i / (float)steps;
+          dx = x - fminf(fmaxf(x, min_x), max_x);
+          dy = y - fminf(fmaxf(y, min_y), max_y);
+          if (dx * dx + dy * dy < (radius + 2.5f) * (radius + 2.5f)) { return 0U; }
+        }
+      }
+
+      dx = bx - fminf(fmaxf(bx, min_x), max_x);
+      dy = by - fminf(fmaxf(by, min_y), max_y);
+      if (require_exit && dx * dx + dy * dy < margin * margin) { return 0U; }
+    }
+  }
+  if (require_exit && !moving_away) { return 0U; }
+
+  /* Swept circle in the LiDAR frame: two end circles joined by a rectangle.
+   * Any bearing newly entered by the footprint must have a fresh return
+   * beyond the entire sweep. A missing return provides no clearance. */
+  float lo = fminf(offset, offset + travel_mm);
+  float hi = fmaxf(offset, offset + travel_mm);
+  for (unsigned bin = 0; bin < LIDAR_GUARD_BINS; ++bin)
+  {
+    float a = (float)bin * (float)MAZE_RAD_PER_DEG;
+    float cx = cosf(a), cy = sinf(a);
+    float initial = escape_ray_circle(cx, cy, offset, radius);
+    float end = fmaxf(initial, escape_ray_circle(cx, cy, offset + travel_mm, radius));
+    if (fabsf(cy) > 0.0001f)
+    {
+      float side = radius / fabsf(cy);
+      if (side * cx >= lo && side * cx <= hi) { end = fmaxf(end, side); }
+    }
+    uint8_t fresh = returns[bin] && dist[bin] >= 50U && age[bin] <= MAZE_SCAN_MAX_AGE_MS;
+    /* The rolling scan predates the current axle frame. Reserve travel
+     * during that age, including a DMA block of timestamp granularity. */
+    float age_margin = fresh ? fabsf(pose->v_mm_s) * (float)(age[bin] + 25U) / 1000.0f : 0.0f;
+    if ((fresh && (float)dist[bin] <= end + age_margin) || (!fresh && end > initial + 0.1f))
+    {
+      return 0U;
+    }
+  }
+  return 1U;
+}
+
 void maze_guard_arm(uint8_t on)
 {
   s_guard_armed = (on != 0U) ? 1U : 0U;

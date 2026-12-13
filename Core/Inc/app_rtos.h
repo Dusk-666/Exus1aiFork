@@ -207,6 +207,7 @@ int app_rtos_post_block(const lidar_block_desc_t *desc);
 /* Interrupt context: one TIM6 tick -> one IMU semaphore credit.
  * Returns 0 if released, -1 if the semaphore was already full (task behind). */
 int app_rtos_imu_tick(void);
+uint8_t app_oled_refresh_paused(void);
 
 /* Interrupt context: UART5 received something, wake the BT RX task. */
 void app_rtos_bt_rx_event(void);

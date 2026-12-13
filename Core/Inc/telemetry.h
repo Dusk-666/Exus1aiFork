@@ -21,7 +21,8 @@
  *   i16 pwm_l, pwm_r (signed CCR, full scale 840)
  *   u8  maze_state ('I','R','D','B','N','T','E'), planner ('F','A','C')
  *   u8  flags: b0 bypass, b1 gyro clipped now, b2 heading from wheels,
- *              b3 guard armed, b4 run active
+ *              b3 guard armed, b4 run active, b5 escape enabled,
+ *              b6 IMU gap fill enabled, b7 feature settings supported
  *   i8  guard result (lidar_guard_result_t)
  *   u16 plan_us, plan_us_max, gyro_sat (count), windup (count), pivot_holds
  *   u8  q_path depth, goal_col, goal_row, speed_scale_pct

@@ -167,6 +167,11 @@
           <button class="btn sm" data-v="360">360</button>
           <button class="btn sm" id="spd-query" title="让小车报告当前速度（V）">查询</button>
         </div>
+        <div class="diag" aria-label="小车功能开关">
+          <label><input type="checkbox" id="feature-escape" disabled> 低速脱困</label>
+          <label><input type="checkbox" id="feature-imu" disabled> IMU 补帧</label>
+        </div>
+        <div class="hint" id="feature-hint" aria-live="polite">等待小车确认功能状态</div>
         <div class="hint" id="spd-hint">范围 60..360 mm/s。跑动中改也立即生效；小车重启后回到 288（不保存）。</div>
       </div>
       <div class="kv"><span>场地图</span><b>5 × 5 · 700 mm</b></div>

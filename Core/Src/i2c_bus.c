@@ -28,6 +28,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "i2c_bus.h"
+#include "app_rtos.h"
 #include "board_pins.h"
 
 #include "cmsis_os2.h"
@@ -213,6 +214,13 @@ static int bus_xfer(xfer_kind_t kind, uint8_t addr7, uint8_t reg,
       /* Refused or timed out: no hardware access, no retry storm. */
       bus_stats.err++;
       return I2C_BUS_TIMEOUT;
+    }
+
+    if (kind == XFER_RAW_WRITE && addr7 == BOARD_OLED_I2C_ADDR_7BIT &&
+        app_oled_refresh_paused())
+    {
+      bus_unlock(mode, stamp);
+      return I2C_BUS_ERR;
     }
 
     /* A persistent BUSY also affects the OLED. Skip the polling HAL preamble

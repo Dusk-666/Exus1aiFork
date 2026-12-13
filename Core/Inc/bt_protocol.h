@@ -61,6 +61,7 @@ typedef enum
                          * y_mm = 1 means explicit, x_mm = the value)  */
   CMD_TYPE_SPEED = 6,   /* cruise speed ("V" report, "V <mm/s>" set:
                          * y_mm = 1 means set, x_mm = mm/s)            */
+  CMD_TYPE_FEATURE = 8, /* X E 0/1 (escape), X I 0/1 (IMU fill) */
   CMD_TYPE_ORIGIN = 7,  /* set start cell and heading ("O col row [heading]":
                          * x_mm = col, y_mm = row, reserved2 = heading) */
 } cmd_type_t;

@@ -205,9 +205,13 @@ void maze_stop(maze_state_t reason);
 void maze_motion_from_rpm(int16_t rpm_l, int16_t rpm_r,
                          float *v_mm_s, float *w_dps);
 
-/* Arm/disarm the veto.  Disarmed (default) the guard is not evaluated at all,
- * so the G/S/P path behaves exactly as before this file existed.  Only a maze
- * run arms it. */
+/* Straight escape uses only fresh evidence and a bounded displacement. */
+#define MAZE_ESCAPE_TRAVEL_MM 50.0f
+int16_t maze_escape_speed_rpm(float cruise_mm_s);
+uint8_t maze_escape_clear(const pose_t *pose, float travel_mm, uint8_t require_exit,
+                          const uint16_t *dist, const uint32_t *age, const uint8_t *returns);
+
+/* Arm/disarm the navigation collision veto. */
 void maze_guard_arm(uint8_t on);
 uint8_t maze_guard_armed(void);
 

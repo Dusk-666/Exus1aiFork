@@ -41,6 +41,7 @@
  * -------------------------------------------------------------------------- */
 
 #include "oled.h"
+#include "app_rtos.h"
 #include "oled_font.h"
 #include "board_pins.h"
 #include "i2c_bus.h"
@@ -67,6 +68,7 @@ static uint8_t fb[OLED_PAGES][OLED_W];
 static uint8_t invert_mask;      /* bit p set -> page p is displayed inverted */
 static uint8_t panel_present;
 static uint8_t next_page;
+
 static oled_stats_t stats;
 
 /* Single static transmit buffer: the OLED task is the only caller, so no lock
@@ -103,6 +105,8 @@ int oled_bus_write(uint8_t ctrl, const uint8_t *buf, uint16_t len)
   {
     return OLED_ERR_PARAM;
   }
+
+  if (app_oled_refresh_paused()) { return OLED_ERR_BUS; }
 
   /* SSD1306 wants the control byte in the same transaction as its payload. */
   tx_buf[0] = ctrl;

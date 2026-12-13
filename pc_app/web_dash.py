@@ -115,6 +115,10 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
         if len(parts) == 2 and parts[1] in ("0", "1"):
             return f"U {parts[1]}", None
         return None, "U 的写法：U 0（防撞门）或 U 1（旁路模式）"
+    if k == "X":
+        if len(parts) == 3 and parts[1] in ("E", "I") and parts[2] in ("0", "1"):
+            return " ".join(parts), None
+        return None, "X E 0/1 设置脱困，X I 0/1 设置 IMU 补帧"
     if k == "V":
         if len(parts) == 1:
             return "V", None
@@ -133,7 +137,7 @@ def ack_prefix(line: str) -> str | None:
     """The firmware log line that proves the car acted on a command."""
     k = line.split(" ")[0]
     return {"S": "[nav] STOP", "Z": "[nav] ZERO", "M": "[maze] run",
-            "O": "[ui] start saved", "U": "[guard]", "V": "[speed]"}.get(k)
+            "O": "[ui] start saved", "U": "[guard]", "V": "[speed]", "X": "[feature]"}.get(k)
 
 
 def git_desc() -> tuple[str, str]:
@@ -165,6 +169,7 @@ def ogm_data_uri(ogm: LocalOGM) -> str:
 class State:
     def __init__(self, sim: bool, ports: str = "") -> None:
         self.sim = sim
+        self.sim_features = {"E": False, "I": False}
         self.lock = threading.Lock()
         self.tel = Telemetry()
         self.ogm = LocalOGM()
@@ -360,7 +365,15 @@ class State:
         """--sim: answer like the firmware so the page can be tried without a car."""
         k = text.split(" ")[0]
         now = time.time()
-        if k == "V":
+        if k == "X":
+            _, feature, on = text.split()
+            with self.lock:
+                accepted = self.run_start is None or self.run_done is not None
+                if accepted:
+                    self.sim_features[feature] = on == "1"
+                value = int(self.sim_features[feature])
+            lines = [f"[feature] {feature} {value} {'ok' if accepted else 'rejected'}"]
+        elif k == "V":
             with self.lock:
                 old = self.cruise if self.cruise is not None else SPEED_BOOT
                 self._sim_cruise = int(text[2:]) if len(text) > 1 else getattr(self, "_sim_cruise", old)
@@ -420,10 +433,14 @@ class State:
         elif line.startswith("[reset]"):
             self.icp_mode = None
             self.icp_pending = None
+        feature_ack = line.split() if line.startswith("[feature] ") else None
         for e in self.cmd_log:          # oldest first: the first waiting match
+            if feature_ack and (len(feature_ack) != 4 or
+                                not e["text"].startswith(f"X {feature_ack[1]} ")):
+                continue
             if (e["st"] == "sent" and e["ack"] and line.startswith(e["ack"])
                     and now - e["ts"] < ACK_WAIT_S + 2.0):
-                e["st"] = "ok"
+                e["st"] = "fail" if feature_ack and feature_ack[3] == "rejected" else "ok"
                 e["note"] = line[:90]
                 break
         m = RE_CRUISE.match(line)
@@ -532,6 +549,9 @@ class State:
                            bool(self.nav.get("bypass")) or
                            self.mcu.get("bypass") == "1"),
                 "nav": self.nav,
+                "features": {"available": self.sim or bool(self.nav.get("flags", 0) & 0x80),
+                             "escape": self.sim_features["E"] if self.sim else bool(self.nav.get("flags", 0) & 0x20),
+                             "imu": self.sim_features["I"] if self.sim else bool(self.nav.get("flags", 0) & 0x40)},
                 "nav_frames": self.tel.nav_frames,
                 "icp": {"mode": self.icp_mode, "pending": self.icp_pending,
                         "available": self.debug_ser is not None and self.debug_ser.is_open},

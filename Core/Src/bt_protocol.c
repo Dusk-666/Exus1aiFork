@@ -339,6 +339,20 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       return BT_OK;
     }
 
+    case 'X':
+    {
+      if (!bt_is_space(*p)) { return BT_ERR_SYNTAX; }
+      bt_skip_spaces(&p);
+      char feature = *p;
+      if (feature >= 'a' && feature <= 'z') { feature -= 'a' - 'A'; }
+      if (feature != 'E' && feature != 'I') { return BT_ERR_SYNTAX; }
+      if (!bt_is_space(*++p)) { return BT_ERR_SYNTAX; }
+      bt_skip_spaces(&p);
+      if ((*p != '0' && *p != '1') || !bt_at_end(p + 1)) { return BT_ERR_SYNTAX; }
+      *out = (cmd_msg_t){.type = CMD_TYPE_FEATURE, .x_mm = feature, .y_mm = *p - '0'};
+      return BT_OK;
+    }
+
     case 'V':
       /* Cruise speed for speed tests (2026-12-08).
        *   "V"         report the current value          (y_mm = 0)
