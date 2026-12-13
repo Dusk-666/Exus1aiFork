@@ -91,6 +91,21 @@ static void show(const char *s)
 int main(void)
 {
   /* ---- accepted -------------------------------------------------------- */
+  cmd_msg_t origin;
+  checks++;
+  if (bt_parse_line("O 4 5", &origin) != BT_OK || origin.reserved2 != 0U)
+  {
+    puts("FAIL  O defaults to north");
+    failures++;
+  }
+  checks++;
+  if (bt_parse_line("O 4 5 3", &origin) != BT_OK || origin.type != CMD_TYPE_ORIGIN ||
+      origin.x_mm != 4 || origin.y_mm != 5 || origin.reserved2 != 3U)
+  {
+    puts("FAIL  O accepts the west orientation");
+    failures++;
+  }
+  expect_err("O 4 5 90", BT_ERR_RANGE);
   expect_ok("X E 1", CMD_TYPE_FEATURE, 'E', 1);
   expect_ok("x i 0\r\n", CMD_TYPE_FEATURE, 'I', 0);
   expect_err("X E 2", BT_ERR_SYNTAX);

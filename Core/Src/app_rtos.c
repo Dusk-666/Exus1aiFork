@@ -589,6 +589,11 @@ static int cmd_sink(const cmd_msg_t *msg)
   /* Start cell and heading: update ui_config in RAM (not flash). */
   if (msg->type == (uint8_t)CMD_TYPE_ORIGIN)
   {
+    if (nav_starting || nav_run_active || recovering)
+    {
+      dbg_printf("[ui] start rejected: navigation is active\r\n");
+      return BT_ERR_BUSY;
+    }
     ui_config_t cfg = *ui_config_get();
     cfg.start_col = (uint8_t)msg->x_mm;
     cfg.start_row = (uint8_t)msg->y_mm;

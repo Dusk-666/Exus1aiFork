@@ -285,11 +285,11 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
     case 'O':
       /* Set start cell and heading (2026-12-11).
        *   "O <col> <row> [<heading>]"
-       * Heading defaults to 90 (north) if omitted. */
+       * Heading is 0=N, 1=E, 2=S, 3=W; defaults to north. */
     {
       int32_t col = 0;
       int32_t row = 0;
-      int32_t heading = 90;
+      int32_t heading = 0;
       int st;
 
       bt_skip_spaces(&p);
@@ -326,7 +326,7 @@ int bt_parse_line(const char *line, cmd_msg_t *out)
       {
         return BT_ERR_RANGE;
       }
-      if ((heading < 0) || (heading > 359))
+      if ((heading < 0) || (heading > 3))
       {
         return BT_ERR_RANGE;
       }

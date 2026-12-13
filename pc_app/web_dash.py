@@ -104,13 +104,13 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
                 return None, "O 的格号从 1 开始（5×5 场地是 1..5）"
             if len(parts) == 4:
                 if not parts[3].isdigit():
-                    return None, "O 的航向必须是 0-359 的整数"
+                    return None, "O 的航向必须是 0–3 的整数"
                 h = int(parts[3])
-                if not (0 <= h <= 359):
-                    return None, "O 的航向范围 0-359（0=东 90=北 180=西 270=南）"
+                if not (0 <= h <= 3):
+                    return None, "O 的航向范围 0–3（北、东、南、西）"
                 return f"O {c} {r} {h}", None
             return f"O {c} {r}", None
-        return None, "O 的写法：O 列 行 [航向]，例如 O 4 5 90"
+        return None, "O 的写法：O 列 行 [航向]，例如 O 4 5 0"
     if k == "U":
         if len(parts) == 2 and parts[1] in ("0", "1"):
             return f"U {parts[1]}", None
@@ -130,7 +130,7 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
         return None, "V 的写法：V（查询）或 V 速度，例如 V 180"
     if k == "G":
         return None, "G 已随逐段导航删除，请用 M 列 行"
-    return None, f"小车不认识 {k}，可用：S Z M O U V P ?"
+    return None, f"小车不认识 {k}，可用：S Z M O U X V P ?"
 
 
 def ack_prefix(line: str) -> str | None:
@@ -185,6 +185,8 @@ class State:
         self.maze = {"state": "-", "goal": "5,1"}
         self.goal_cell = (5, 1)
         self.start_cell = (4, 5)
+        self.start_heading = 0
+        self.start_ack = None
         self.bench = False
         self.run_start: float | None = None
         self.run_done: float | None = None
@@ -335,7 +337,7 @@ class State:
         self._log_cmd("S", "sent" if r == "ok" else "fail")
         return r == "ok"
 
-    def run_seq(self, seq: list[tuple[str, float]]) -> dict:
+    def run_seq(self, seq: list[tuple[str, float]], origin: tuple[int, int, int] | None = None) -> dict:
         """Send (line, pause-after) pairs.  One sequence at a time."""
         if not self.seq_lock.acquire(blocking=False):
             return {"busy": True}
@@ -343,6 +345,9 @@ class State:
             gen = self.stop_gen
             sent: list[str] = []
             for i, (text, pause) in enumerate(seq):
+                if origin is not None and i == 0:
+                    with self.lock:
+                        self.start_ack = None
                 r = self.write_cmd(text, gen)
                 if r == "abort":
                     rest = " ".join(t for t, _ in seq[i:])
@@ -352,6 +357,29 @@ class State:
                 if r != "ok":
                     return {"ok": False, "sent": sent, "error": "写串口失败（蓝牙断了？）"}
                 sent.append(text)
+                if origin is not None and i == 0:
+                    deadline = time.monotonic() + ACK_WAIT_S
+                    expected = f"[ui] start saved {origin[0]},{origin[1]} heading {origin[2]}"
+                    while gen == self.stop_gen:
+                        with self.lock:
+                            ack = self.start_ack
+                        if ack == expected:
+                            break
+                        if ack and ack.startswith("[ui] start rejected:"):
+                            return {"ok": False, "sent": sent, "error": ack}
+                        if time.monotonic() >= deadline:
+                            return {"ok": False, "sent": sent, "error": "未收到匹配的车端起点确认，发车已取消"}
+                        time.sleep(0.02)
+                if origin is not None and text.startswith("M "):
+                    with self.lock:
+                        self.start_cell = origin[:2]
+                        self.start_heading = origin[2]
+                        self.ogm.clear()
+                        self.trail.clear()
+                        self.plan = []
+                        self.prev = None
+                        self.ogm_uri = ""
+                        self.ogm_origin_cell = self.start_cell
                 end = time.time() + pause
                 while time.time() < end:
                     if gen != self.stop_gen:
@@ -365,7 +393,10 @@ class State:
         """--sim: answer like the firmware so the page can be tried without a car."""
         k = text.split(" ")[0]
         now = time.time()
-        if k == "X":
+        if k == "O":
+            _, col, row, *heading = text.split()
+            lines = [f"[ui] start saved {col},{row} heading {heading[0] if heading else '0'}"]
+        elif k == "X":
             _, feature, on = text.split()
             with self.lock:
                 accepted = self.run_start is None or self.run_done is not None
@@ -433,14 +464,18 @@ class State:
         elif line.startswith("[reset]"):
             self.icp_mode = None
             self.icp_pending = None
+        if line.startswith(("[ui] start saved ", "[ui] start rejected:")):
+            self.start_ack = line
         feature_ack = line.split() if line.startswith("[feature] ") else None
         for e in self.cmd_log:          # oldest first: the first waiting match
             if feature_ack and (len(feature_ack) != 4 or
                                 not e["text"].startswith(f"X {feature_ack[1]} ")):
                 continue
-            if (e["st"] == "sent" and e["ack"] and line.startswith(e["ack"])
+            origin_rejected = e["text"].startswith("O ") and line.startswith("[ui] start rejected:")
+            if (e["st"] == "sent" and e["ack"] and (line.startswith(e["ack"]) or origin_rejected)
                     and now - e["ts"] < ACK_WAIT_S + 2.0):
-                e["st"] = "fail" if feature_ack and feature_ack[3] == "rejected" else "ok"
+                rejected = origin_rejected or (feature_ack and feature_ack[3] == "rejected")
+                e["st"] = "fail" if rejected else "ok"
                 e["note"] = line[:90]
                 break
         m = RE_CRUISE.match(line)
@@ -477,8 +512,10 @@ class State:
                 self.ogm.clear()
                 self.trail.clear()
                 self.ogm_origin_cell = self.start_cell
-            self.ogm.integrate(tel.x + origin_x, tel.y + origin_y,
-                               tel.heading, tel.scan)
+            east, north = ((tel.x, tel.y), (tel.y, -tel.x),
+                           (-tel.x, -tel.y), (-tel.y, tel.x))[self.start_heading]
+            self.ogm.integrate(east + origin_x, north + origin_y,
+                               tel.heading - self.start_heading * 90, tel.scan)
             now = time.time()
             if now - self.last_trail > 0.2:
                 self.last_trail = now
@@ -534,7 +571,8 @@ class State:
                 "plan": self.plan,
                 "ogm": {"png": self.ogm_uri, "known": occ + free, "occ": occ, "free": free},
                 "goal": {"col": self.goal_cell[0], "row": self.goal_cell[1]},
-                "start": {"col": self.start_cell[0], "row": self.start_cell[1]},
+                "start": {"col": self.start_cell[0], "row": self.start_cell[1],
+                          "heading": self.start_heading},
                 "link": {"frames": self.tel.frames, "data": self.tel.data_frames,
                          "crc": self.tel.crc_errors,
                          "bps": self.tel.stats.get("bytes_per_s", 0),
@@ -859,15 +897,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"error": "先打开右上角的台架控制开关"})
             return
 
-        def cell(v, dflt):
-            try:
-                c, r = int(v[0]), int(v[1])
-            except (TypeError, ValueError, IndexError):
-                c, r = dflt
-            return c, r
+        def cell(v):
+            if isinstance(v, list) and len(v) == 2 and all(type(n) is int and 1 <= n <= 5 for n in v):
+                return tuple(v)
+            return None
 
-        goal = cell(body.get("goal"), (5, 1))
-        start = cell(body.get("start"), (4, 5))
+        origin = None
         if action == "raw":
             seq = [(raw_line, 0.0)]
         elif action == "start":
@@ -876,8 +911,25 @@ class Handler(BaseHTTPRequestHandler):
                 # Z twice with a gap (the first write after the SPP port opens
                 # is sometimes swallowed, see tools/bt_run.ps1), then a settle
                 # before M so the pose reset has run.
-                seq = [("Z", 0.25), ("Z", 0.7), (f"M {goal[0]} {goal[1]}", 0.0)]
+                goal, start = cell(body.get("goal")), cell(body.get("start"))
+                heading = body.get("heading", 0)
+                if start is None or goal is None or type(heading) is not int or not 0 <= heading <= 3:
+                    self._json(400, {"error": "起点、终点或朝向无效"})
+                    return
+                if start == goal:
+                    self._json(400, {"error": "起点和终点必须不同"})
+                    return
+                with s.lock:
+                    running = s.nav.get("run", False) or (s.run_start is not None and s.run_done is None)
+                if running:
+                    self._json(409, {"error": "请先停车，再设置新起点"})
+                    return
+                origin = (*start, heading)
+                seq = [(f"O {start[0]} {start[1]} {heading}", 0.0),
+                       ("Z", 0.25), ("Z", 0.7), (f"M {goal[0]} {goal[1]}", 0.0)]
             elif mode == "return":
+                with s.lock:
+                    start = s.start_cell
                 seq = [(f"M {start[0]} {start[1]}", 0.0)]
             else:
                 self._json(400, {"error": "mode 只能是 maze / return"})
@@ -901,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
             if err:
                 self._json(400, {"error": f"{text}: {err}"})
                 return
-        res = s.run_seq(seq)
+        res = s.run_seq(seq, origin)
         if res.get("busy"):
             self._json(409, {"error": "上一组命令还在发送（开始序列约 1 秒），STOP 不受影响"})
             return
@@ -911,8 +963,6 @@ class Handler(BaseHTTPRequestHandler):
             p = sent_m[-1].split(" ")
             with s.lock:
                 s.goal_cell = (int(p[1]), int(p[2]))
-                if action == "start" and body.get("mode", "maze") == "maze":
-                    s.start_cell = start
         self._json(200 if res.get("ok") or res.get("aborted") else 503, res)
 
 

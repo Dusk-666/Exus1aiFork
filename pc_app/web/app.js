@@ -3,6 +3,8 @@ const $ = (id) => document.getElementById(id);
 
 const MIN = -1000, SPAN = 5000, CELL = 700, ROWS = 5;
 let S = null;
+let previewStartEdited = false;
+const compassLabels = ["北", "东", "南", "西"];
 let W = 760, H = 760;
 let ogmImg = null, lastPng = "";
 let lastFrames = 0, lastFrameT = 0, rate = 0;
@@ -17,7 +19,19 @@ function X(x) { return (x - MIN) / SPAN * W; }
 function Y(y) { return H - (y - MIN) / SPAN * H; }
 function mapPoint(x, y) {
   if (!S) return [x, y];
-  return [x + (S.start.col - 1) * CELL, y + (5 - S.start.row) * CELL];
+  const [east, north] = [[x, y], [y, -x], [-x, -y], [-y, x]][S.start.heading ?? 0];
+  return [east + (S.start.col - 1) * CELL, north + (ROWS - S.start.row) * CELL];
+}
+
+function readStart() {
+  const start = [Number($("sc").value), Number($("sr").value)];
+  return start.every((v) => Number.isInteger(v) && v >= 1 && v <= ROWS) ? start : null;
+}
+
+function previewStart() {
+  const start = readStart();
+  if (!start || (S && !previewStartEdited)) return null;
+  return { start, heading: Number($("start-heading").value) };
 }
 
 function resize() {
@@ -102,10 +116,11 @@ function draw() {
     }
   }
 
-  if (!S) { return; }
+  const preview = previewStart();
+  if (!S && !preview) { return; }
 
   // ---- planned leg (MCU) -------------------------------------------------
-  if (layer("ly-plan") && S.plan && S.plan.length >= 1) {
+  if (layer("ly-plan") && S?.plan && S.plan.length >= 1) {
     ctx.save();
     ctx.setLineDash([6, 5]);
     ctx.strokeStyle = "#2563eb"; ctx.lineWidth = 2;
@@ -128,7 +143,7 @@ function draw() {
   }
 
   // ---- travelled trail ---------------------------------------------------
-  if (layer("ly-trail") && S.trail && S.trail.length >= 2) {
+  if (layer("ly-trail") && S?.trail && S.trail.length >= 2) {
     ctx.strokeStyle = "#0ea5e9"; ctx.lineWidth = 2.5; ctx.lineJoin = "round";
     ctx.beginPath();
     S.trail.forEach((p, i) => {
@@ -139,7 +154,7 @@ function draw() {
   }
 
   // ---- scan points -------------------------------------------------------
-  if (layer("ly-scan") && S.scan) {
+  if (layer("ly-scan") && S?.scan) {
     const h = S.pose.h * Math.PI / 180;
     ctx.fillStyle = "#f97316";
     for (let b = 0; b < S.scan.length; b++) {
@@ -153,18 +168,32 @@ function draw() {
 
   // ---- robot -------------------------------------------------------------
   if (layer("ly-robot")) {
-    const [x, y] = mapPoint(S.pose.x, S.pose.y);
-    ctx.save();
-    ctx.translate(X(x), Y(y));
-    ctx.rotate(-S.pose.h * Math.PI / 180);
-    ctx.shadowColor = "rgba(220,38,38,.35)"; ctx.shadowBlur = 8;
-    ctx.beginPath();
-    ctx.moveTo(12, 0); ctx.lineTo(-8, -7.5); ctx.lineTo(-8, 7.5); ctx.closePath();
-    ctx.fillStyle = "#dc2626"; ctx.fill();
-    ctx.shadowBlur = 0;
-    ctx.beginPath(); ctx.arc(0, 0, 2, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill();
-    ctx.restore();
+    const running = S?.nav?.run || (S?.sim && S?.run_state === "running");
+    if (S && (!preview || running)) {
+      const [x, y] = mapPoint(S.pose.x, S.pose.y);
+      drawRobot(x, y, S.pose.h - (S.start.heading ?? 0) * 90, "#dc2626");
+    }
+    if (preview) {
+      const x = (preview.start[0] - 1) * CELL, y = (ROWS - preview.start[1]) * CELL;
+      drawRobot(x, y, 90 - preview.heading * 90, "#15803d");
+      ctx.fillStyle = "#15803d";
+      ctx.font = "600 12px 'Segoe UI', sans-serif";
+      ctx.fillText("待发车", X(x), Y(y) + 22);
+    }
   }
+}
+
+function drawRobot(x, y, heading, color) {
+  ctx.save();
+  ctx.translate(X(x), Y(y));
+  ctx.rotate(-heading * Math.PI / 180);
+  ctx.shadowColor = color; ctx.shadowBlur = 8;
+  ctx.beginPath();
+  ctx.moveTo(12, 0); ctx.lineTo(-8, -7.5); ctx.lineTo(-8, 7.5); ctx.closePath();
+  ctx.fillStyle = color; ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.beginPath(); ctx.arc(0, 0, 2, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill();
+  ctx.restore();
 }
 
 function drawCurve() {
@@ -461,13 +490,20 @@ $("btn-icp-apply").addEventListener("click", () => setIcpMode("apply"));
 
 function readTask(mode = "maze") {
   const goal = [Number($("gc").value), Number($("gr").value)];
-  const start = [Number($("sc").value), Number($("sr").value)];
-  const cellOk = (c) => c.every((v) => Number.isInteger(v) && v >= 1 && v <= 5);
-  if (!cellOk(goal) || !cellOk(start)) return { err: "格号必须是 1..5 的整数" };
   if (mode === "return") {
-    return { mode, goal, start, text: `返程 → 起点 (${start[0]},${start[1]})，保留地图` };
+    const start = S ? [S.start.col, S.start.row] : null;
+    if (!start) return { err: "等待当前起点" };
+    return { mode, goal, start, text: "返程 → 起点 (" + start.join(",") + ")，保留地图" };
   }
-  return { mode, goal, start, text: `清零位姿 + 迷宫 → 终点 (${goal[0]},${goal[1]})` };
+  const start = readStart();
+  const heading = Number($("start-heading").value);
+  if (!start || !goal.every((v) => Number.isInteger(v) && v >= 1 && v <= ROWS)) {
+    return { err: "格号必须是 1..5 的整数" };
+  }
+  if (start[0] === goal[0] && start[1] === goal[1]) return { err: "起点和终点必须不同" };
+  const text = "起点 (" + start.join(",") + ") 朝" + compassLabels[heading] +
+               " → 终点 (" + goal.join(",") + ")，清零发车";
+  return { mode, goal, start, heading, text };
 }
 
 function refreshTask() {
@@ -476,7 +512,8 @@ function refreshTask() {
   $("taskhint").textContent = t.err ? `将执行：参数有误 · ${t.err}` : `将执行：${t.text}`;
   $("btn-start").textContent = "开始：迷宫";
   $("btn-return").textContent = r.err ? "返程（保留地图）" : `返程 → (${r.start[0]},${r.start[1]})`;
-  if (S) { updateDom(); draw(); }   // pending goal: task card + map, at once
+  if (S) { updateDom(); }
+  draw();
 }
 
 function say(msg, bad) {
@@ -491,15 +528,21 @@ async function cmd(action, extra) {
   if (r.ok && r.data.aborted) say("STOP 打断了这组命令，剩下的没有发", true);
   else if (r.ok) say(`已发送：${(r.data.sent || []).join(" → ")}`, false);
   else say(`没发出去：${r.data.error || "HTTP " + r.status}`, true);
-  return r.ok;
+  return r.ok && !r.data.aborted;
 }
 
 function stopNow() { return cmd("stop"); }
 
-$("btn-start").addEventListener("click", () => {
+$("btn-start").addEventListener("click", async () => {
   const t = readTask();
   if (t.err) { alert(t.err); return; }
-  cmd("start", { mode: t.mode, goal: t.goal, start: t.start });
+  if (await cmd("start", { mode: t.mode, goal: t.goal, start: t.start, heading: t.heading })) {
+    const current = readTask();
+    if (!current.err && current.start.join() === t.start.join() && current.heading === t.heading) {
+      previewStartEdited = false;
+      draw();
+    }
+  }
 });
 $("btn-stop").addEventListener("click", stopNow);
 $("btn-return").addEventListener("click", () => {
@@ -511,7 +554,11 @@ $("btn-zero").addEventListener("click", () => {
   if (!confirm("清零位姿会同时清掉地图（返程需要的地图也没了）。继续？")) return;
   cmd("zero");
 });
-["sc", "sr", "gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
+["sc", "sr", "start-heading"].forEach((id) => $(id).addEventListener("input", () => {
+  previewStartEdited = true;
+  refreshTask();
+}));
+["gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
 refreshTask();
 $("btn-guard-enabled").addEventListener("click", () => {
   if (S && !S.bypass) return;
@@ -541,6 +588,15 @@ function checkCmd(text) {
     }
     return { err: "M 的写法：M 或 M 列 行，例如 M 5 1" };
   }
+  if (k === "O") {
+    if ((p.length === 3 || p.length === 4) && p.slice(1).every((v) => /^\d+$/.test(v))) {
+      const [, col, row, heading = "0"] = p;
+      if (+col >= 1 && +col <= 32 && +row >= 1 && +row <= 32 && +heading <= 3) {
+        return { line: "O " + +col + " " + +row + " " + +heading };
+      }
+    }
+    return { err: "O 列 行 朝向（0=北、1=东、2=南、3=西）" };
+  }
   if (k === "U") {
     if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
     return { err: "U 的写法：U 0（防撞门）或 U 1（旁路模式）" };
@@ -561,7 +617,7 @@ function checkCmd(text) {
     return { err: "V 的写法：V（查询）或 V 速度，例如 V 180" };
   }
   if (k === "G") return { err: "G 已随逐段导航删除，请用 M 列 行" };
-  return { err: `小车不认识 ${k}，可用：S Z M U V P ?` };
+  return { err: `小车不认识 ${k}，可用：S Z M O U X V P ?` };
 }
 
 const HIST_KEY = "amr_cmd_hist";

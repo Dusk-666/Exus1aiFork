@@ -147,8 +147,14 @@
       <div class="fields">
         <label>起点 <input id="sc" value="4"><input id="sr" value="5"></label>
         <label>终点 <input id="gc" value="5"><input id="gr" value="1"></label>
+        <label>车头朝向
+          <select id="start-heading">
+            <option value="0">北</option><option value="1">东</option>
+            <option value="2">南</option><option value="3">西</option>
+          </select>
+        </label>
       </div>
-      <div class="hint">开始会清零位姿和地图。返程会保留地图并驶向设置的起点格。</div>
+      <div class="hint">起点改动会立即预览。开始前请把实车摆到所选起点与朝向。返程沿用已确认的起点并保留地图。</div>
       <div class="speedbox">
         <div class="speed-head">
           <span>巡航速度</span>
