@@ -373,11 +373,11 @@ _Static_assert(BOARD_PRIO_KERNEL   == 15U, "SysTick/PendSV must stay lowest");
 #define BOARD_KEY_PREV_PORT   GPIOB
 #define BOARD_KEY_PREV_PIN    GPIO_PIN_1
 #define BOARD_KEY_NEXT_PORT   GPIOB
-#define BOARD_KEY_NEXT_PIN    GPIO_PIN_13
+#define BOARD_KEY_NEXT_PIN    GPIO_PIN_15
 #define BOARD_KEY_SEL_PORT    GPIOB
 #define BOARD_KEY_SEL_PIN     GPIO_PIN_14
 #define BOARD_KEY_OK_PORT     GPIOB
-#define BOARD_KEY_OK_PIN      GPIO_PIN_15
+#define BOARD_KEY_OK_PIN      GPIO_PIN_13
 #define BOARD_KEY_ACTIVE_LOW  1
 _Static_assert((BOARD_KEY_PREV_PIN != BOARD_KEY_NEXT_PIN) &&
                (BOARD_KEY_NEXT_PIN != BOARD_KEY_SEL_PIN) &&

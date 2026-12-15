@@ -111,10 +111,6 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
                 return f"O {c} {r} {h}", None
             return f"O {c} {r}", None
         return None, "O 的写法：O 列 行 [航向]，例如 O 4 5 0"
-    if k == "U":
-        if len(parts) == 2 and parts[1] in ("0", "1"):
-            return f"U {parts[1]}", None
-        return None, "U 的写法：U 0（防撞门）或 U 1（旁路模式）"
     if k == "X":
         if len(parts) == 3 and parts[1] in ("E", "I") and parts[2] in ("0", "1"):
             return " ".join(parts), None
@@ -130,14 +126,14 @@ def parse_cmd(text: str) -> tuple[str | None, str | None]:
         return None, "V 的写法：V（查询）或 V 速度，例如 V 180"
     if k == "G":
         return None, "G 已随逐段导航删除，请用 M 列 行"
-    return None, f"小车不认识 {k}，可用：S Z M O U X V P ?"
+    return None, f"小车不认识 {k}，可用：S Z M O X V P ?"
 
 
 def ack_prefix(line: str) -> str | None:
     """The firmware log line that proves the car acted on a command."""
     k = line.split(" ")[0]
     return {"S": "[nav] STOP", "Z": "[nav] ZERO", "M": "[maze] run",
-            "O": "[ui] start saved", "U": "[guard]", "V": "[speed]", "X": "[feature]"}.get(k)
+            "O": "[ui] start saved", "V": "[speed]", "X": "[feature]"}.get(k)
 
 
 def git_desc() -> tuple[str, str]:
@@ -170,6 +166,8 @@ class State:
     def __init__(self, sim: bool, ports: str = "") -> None:
         self.sim = sim
         self.sim_features = {"E": False, "I": False}
+        self.mode_ready = False
+        self.nav_revision = 0
         self.lock = threading.Lock()
         self.tel = Telemetry()
         self.ogm = LocalOGM()
@@ -345,6 +343,10 @@ class State:
             gen = self.stop_gen
             sent: list[str] = []
             for i, (text, pause) in enumerate(seq):
+                if text.split()[0] == "M":
+                    error = self._prepare_navigation(gen)
+                    if error is not None:
+                        return {"ok": False, "sent": sent, **error}
                 if origin is not None and i == 0:
                     with self.lock:
                         self.start_ack = None
@@ -389,10 +391,45 @@ class State:
         finally:
             self.seq_lock.release()
 
+    def _prepare_navigation(self, gen: int) -> dict | None:
+        # Use a fresh NAV frame after sending the idempotent setup command.
+        # Firmware does not print a reply if the mode was already selected.
+        deadline = time.monotonic() + ACK_WAIT_S
+        with self.lock:
+            was_running = self.nav.get("run", False) or (
+                self.sim and self.run_start is not None and self.run_done is None)
+        if was_running:
+            return {"error": "请先停车，再发起新任务"}
+        result = self.write_cmd("U 1", gen)
+        if result == "abort":
+            return {"aborted": True}
+        if result != "ok":
+            return {"error": "写串口失败（蓝牙断了？）"}
+        self.rec_bt("PC> U 1")
+        with self.lock:
+            revision = self.nav_revision
+        while gen == self.stop_gen:
+            with self.lock:
+                fresh = self.nav_revision != revision
+                if self.sim and self.mode_ready:
+                    return None
+                if fresh and not self.nav.get("run") and self.nav.get("bypass") and not self.nav.get("guard_armed"):
+                    return None
+            if not self.link_up():
+                return {"error": "蓝牙已断开，任务未发送"}
+            if time.monotonic() >= deadline:
+                return {"error": "未收到车端运行设置确认，任务未发送"}
+            time.sleep(0.02)
+        return {"aborted": True}
+
     def _sim_echo(self, text: str) -> None:
         """--sim: answer like the firmware so the page can be tried without a car."""
         k = text.split(" ")[0]
         now = time.time()
+        if text == "U 1":
+            with self.lock:
+                self.mode_ready = True
+            return
         if k == "O":
             _, col, row, *heading = text.split()
             lines = [f"[ui] start saved {col},{row} heading {heading[0] if heading else '0'}"]
@@ -414,11 +451,8 @@ class State:
         else:
             lines = {"S": ["[nav] STOP: Q_Path cleared, PWM to 0 (sim)", "[maze] run stopped (sim)"],
                      "Z": ["[nav] ZERO: Q_Path cleared, pose + encoders will zero (sim)"],
-                     "M": [f"[maze] run 5x5 cell 700 mm (sim) -> goal {text[2:] or 'exit'}"],
-                     "U": ["[guard] (sim) " + ("bypass ON" if text == "U 1" else "bypass off")]}.get(k, [])
+                     "M": [f"[maze] run 5x5 cell 700 mm (sim) -> goal {text[2:] or 'exit'}"]}.get(k, [])
         with self.lock:
-            if k == "U":
-                self.mcu["bypass"] = "1" if text == "U 1" else "0"
             for ln in lines:
                 self.btlog.append(time.strftime("%H:%M:%S ", time.localtime(now)) + ln)
                 self.on_event_line(ln)
@@ -435,8 +469,10 @@ class State:
         now = time.time()
         with self.lock:
             self.nav = nav
+            self.nav_revision += 1
             for ln in new_lines:
-                self.btlog.append(time.strftime("%H:%M:%S ", time.localtime(now)) + ln)
+                if not ln.startswith("[guard]"):
+                    self.btlog.append(time.strftime("%H:%M:%S ", time.localtime(now)) + ln)
                 self.on_event_line(ln)
         if self.rec_csv is not None:
             try:
@@ -498,7 +534,7 @@ class State:
                 self.run_done = now
             if self.cur_run is not None:
                 self._run_row(now, line[:120])
-        if line.startswith(("[maze]", "[guard]", "[cont]", "[plan]")):
+        if line.startswith(("[maze]", "[cont]", "[plan]")):
             self.events.append(line)
 
     # ---------------------------------------------------------------- data
@@ -539,8 +575,7 @@ class State:
                     e["st"], e["note"] = "info", "这条命令小车不回执"
                 elif now - e["ts"] > ACK_WAIT_S:
                     e["st"] = "noack"
-                    e["note"] = ("状态没变时小车不打印" if e["text"].startswith("U ")
-                                 else f"{ACK_WAIT_S:.0f} 秒内没看到小车回执")
+                    e["note"] = f"{ACK_WAIT_S:.0f} 秒内没看到小车回执"
             out.append({k: e[k] for k in ("id", "t", "text", "st", "note")})
         return out
 
@@ -583,10 +618,8 @@ class State:
                 "run_state": run_state,
                 "events": list(self.events),
                 "bench": self.bench,
-                "bypass": (bool(getattr(self.tel, "bypass", False)) or
-                           bool(self.nav.get("bypass")) or
-                           self.mcu.get("bypass") == "1"),
-                "nav": self.nav,
+                "nav": {key: value for key, value in self.nav.items()
+                        if key not in ("guard", "guard_armed", "bypass")},
                 "features": {"available": self.sim or bool(self.nav.get("flags", 0) & 0x80),
                              "escape": self.sim_features["E"] if self.sim else bool(self.nav.get("flags", 0) & 0x20),
                              "imu": self.sim_features["I"] if self.sim else bool(self.nav.get("flags", 0) & 0x40)},
@@ -741,10 +774,6 @@ class McuReader(threading.Thread):
             s.mcu["STK"] = line[5:]
         elif line.startswith("[1s] SAFE:"):
             s.mcu["SAFE"] = line[10:]
-        elif line.startswith("[1s] L:"):
-            # The 1 Hz link line carries " BP" while the collision gate is
-            # bypassed; expose it so the page can show a red warning.
-            s.mcu["bypass"] = "1" if " BP" in line else "0"
         elif line.startswith("[1s] P:"):
             m = re.search(r"MZ: (\S+) (\d+),(\d+)", line)
             if m:

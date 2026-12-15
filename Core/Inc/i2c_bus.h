@@ -65,6 +65,18 @@ int i2c_bus_mem_write(uint8_t addr7, uint8_t reg, const uint8_t *buf, uint16_t l
  * Returns 0 if the bus came back. */
 int i2c_bus_recover(void);
 
+/* One bounded repair episode, reported after a real sample or cancellation. */
+typedef struct
+{
+  uint32_t sequence, elapsed_ms;
+  int reset_rc, clear_rc;
+  uint8_t attempts, sampled;
+  const char *reason;
+} i2c_repair_report_t;
+
+void i2c_bus_imu_sample_result(int result, uint8_t running);
+uint8_t i2c_bus_take_repair(i2c_repair_report_t *out);
+
 /* I2C1 error notification from HAL interrupt context. */
 void i2c_bus_on_error(void);
 
@@ -86,6 +98,17 @@ typedef struct
   uint32_t boot_locks;
 } i2c_bus_stats_t;
 
+/* Failed IMU reads since the most recent successful IMU read.
+ * owner is the 7-bit bus address, 0xff during recovery, zero when idle. */
+typedef struct
+{
+  uint32_t lock_fail, budget_fail, start_fail, wait_fail, irq_fail;
+  uint32_t error, hold_us;
+  uint8_t owner, state, busy, sda, scl, status;
+  char phase;
+} i2c_imu_diag_t;
+
+void i2c_bus_get_imu_diag(i2c_imu_diag_t *out);
 void i2c_bus_get_stats(i2c_bus_stats_t *out);
 
 #endif /* I2C_BUS_H */

@@ -82,11 +82,6 @@
         <button class="btn" id="btn-zero" disabled>清零位姿 Z</button>
       </div>
       <div class="hint" id="taskhint">将执行：—</div>
-      <div class="seg" id="guard-seg">
-        <span class="seg-label">模式</span>
-        <button class="seg-btn" id="btn-guard-enabled" disabled>防撞门</button>
-        <button class="seg-btn warn" id="btn-guard-bypass" disabled>旁路模式</button>
-      </div>
       <div class="hint" id="benchhint">台架控制关闭 · 只读遥测（停车按钮始终可用）</div>
     </section>
 
@@ -117,7 +112,7 @@
           <tr><td>V / V 速度</td><td>查询 / 设置巡航速度（60..360 mm/s），如 V 180；重启回到 288</td></tr>
           <tr><td>P、?</td><td>查询（当前固件不回复）</td></tr>
         </table>
-        <div class="hint">回执：S→[nav] STOP，Z→[nav] ZERO，M→[maze] run，U→[guard]，V→[speed]。3 秒内没看到会标黄。G 命令已随逐段导航删除。</div>
+        <div class="hint">回执：S→[nav] STOP，Z→[nav] ZERO，M→[maze] run，V→[speed]。3 秒内没看到会标黄。G 命令已随逐段导航删除。</div>
       </details>
     </section>
 
@@ -134,7 +129,6 @@
         <div><span>积分冻结 / 停车再转</span><b id="d-wu">—</b></div>
         <div><span>规划耗时 上次/最大</span><b id="d-plan">—</b></div>
         <div><span>Q_Path / 速度系数</span><b id="d-q">—</b></div>
-        <div><span>防撞模式</span><b id="d-guard">—</b></div>
         <div><span>v / ω</span><b id="d-vw">—</b></div>
         <div><span>墙距 左 / 右 / 前</span><b id="d-wall">—</b></div>
         <div><span>建图 版本 · 已知 / 占据</span><b id="d-ogm">—</b></div>

@@ -1,10 +1,8 @@
 /* -----------------------------------------------------------------------------
  * oled.c - SSD1306 128x64 panel on the shared I2C1 bus.
  *
- * Two layers, as oled.h requires: a 1 KiB framebuffer that never touches
- * hardware, and oled_bus_write() as the single transport seam.  Everything
- * except oled_bus_write()/oled_init() is pure memory work, which is why the
- * panel can be missing without breaking anything except the transfer itself.
+ * The framebuffer is used at boot. The live menu writes addressed text
+ * patches directly, after the IMU has had its sampling slot.
  *
  * FRAMEBUFFER LAYOUT = the panel's own layout
  * -------------------------------------------
@@ -14,30 +12,8 @@
  * No bit rotation anywhere: the alternative (a linear pixel buffer) would burn
  * CPU in the 50 ms slot for no benefit on a fixed 6x8 font.
  *
- * TIMING AND WHY A PAGE IS SENT IN CHUNKS
- * ---------------------------------------
- * CODING_STANDARDS 2.4 sets a < 3 ms mutex hold target and 5.1 caps a single
- * transaction at 10 ms.  Do the arithmetic for this bus before believing any
- * estimate:
- *
- *     100 kHz = 100 000 bit/s = 11 111 byte/s (9 bit times per byte, ACK incl.)
- *     128 data bytes + 1 control byte = 129 bytes  ->  ~11.6 ms   TOO LONG
- *      32 data bytes + 1 control byte =  33 bytes  ->  ~2.97 ms   fits
- *
- * So oled_refresh_page() sends the page as OLED_CHUNK_BYTES-byte transactions:
- * still one page per call (the oled.h contract), but no single mutex hold can
- * exceed the 3 ms target, and an IMU acquisition waiting on the bus waits at
- * most one chunk, not a whole page.
- *
- *   This also means the "128 B ~= 1.5 ms" figure in oled.h/CODING_STANDARDS 3.4
- *   does not hold for a 100 kHz bus (1.5 ms would be ~16 data bytes; at 400 kHz
- *   a page is still ~2.9 ms).  The real hold time is measured in software
- *   (i2c_bus_stats_t.hold_us_max) and printed in the 1 Hz line; the estimate
- *   above is labelled an estimate.  Both docs need correcting on hardware day.
- *
- *   Chunking is safe because the SSD1306 keeps its own column pointer: a second
- *   device (the MPU-6500) using the bus in between does not disturb it, and the
- *   next refresh rewrites the whole page anyway.
+ * At 100 kHz a three-character patch takes about 2.34 ms including
+ * the slave address. The driver uses interrupts and a bounded completion wait.
  * -------------------------------------------------------------------------- */
 
 #include "oled.h"
@@ -67,7 +43,6 @@
 static uint8_t fb[OLED_PAGES][OLED_W];
 static uint8_t invert_mask;      /* bit p set -> page p is displayed inverted */
 static uint8_t panel_present;
-static uint8_t next_page;
 
 static oled_stats_t stats;
 
@@ -127,7 +102,7 @@ int oled_bus_write(uint8_t ctrl, const uint8_t *buf, uint16_t len)
 /* ========================================================================== */
 int oled_init(void)
 {
-  /* Standard SSD1306 power-up sequence.  Only Page addressing mode (0x20 0x00)
+  /* Standard SSD1306 power-up sequence.  Only Page addressing mode (0x20 0x02)
    * is usable here: it is what makes "one page = one 128-byte write" true. */
   static const uint8_t init_seq[] =
   {
@@ -137,7 +112,7 @@ int oled_init(void)
     0xD3U, 0x00U,       /* display offset 0                                  */
     0x40U,              /* start line 0                                      */
     0x8DU, 0x14U,       /* charge pump on (module has no external VCC)        */
-    0x20U, 0x00U,       /* memory addressing mode = PAGE                     */
+    0x20U, 0x02U,       /* memory addressing mode = PAGE                     */
     0xA1U,              /* segment remap: column 127 -> SEG0 (module wiring)   */
     0xC8U,              /* COM scan direction remapped                       */
     0xDAU, 0x12U,       /* COM pins: alternative, no left/right remap        */
@@ -151,7 +126,6 @@ int oled_init(void)
   };
 
   panel_present = 0U;
-  next_page = 0U;
   invert_mask = 0U;
   memset(&stats, 0, sizeof(stats));
   oled_clear();
@@ -263,6 +237,28 @@ int oled_invert_row(uint8_t row, uint8_t inverted)
 /* ========================================================================== */
 /* transferring the framebuffer                                               */
 /* ========================================================================== */
+/* Co=1 prefixes each address command. Co=0 starts the final data stream.
+ * Every chunk is independently addressed, including retries after a pause. */
+int oled_write_chars(uint8_t row, uint8_t col, const char *text, uint8_t count)
+{
+  if (!panel_present) { return OLED_ERR_ABSENT; }
+  if (!text || row >= OLED_ROWS || !count || count > OLED_TEXT_CHUNK ||
+      col + count > OLED_COLS) { return OLED_ERR_PARAM; }
+  uint8_t x = col * OLED_CELL_W;
+  uint8_t packet[7U + OLED_TEXT_CHUNK * OLED_CELL_W] = {
+    0x80U, (uint8_t)(0xB0U | row), 0x80U, (uint8_t)(x & 15U),
+    0x80U, (uint8_t)(0x10U | (x >> 4)), OLED_CTRL_DATA
+  };
+  for (uint8_t i = 0U; i < count; i++)
+  {
+    uint8_t glyph = to_ascii(text[i]) - OLED_FONT_FIRST;
+    memcpy(packet + 7U + i * OLED_CELL_W, oled_font_6x8[glyph], OLED_CELL_W);
+  }
+  int result = i2c_bus_write(BOARD_OLED_I2C_ADDR_7BIT, packet,
+                             7U + count * OLED_CELL_W, 4U);
+  return result == I2C_BUS_OK ? OLED_OK : OLED_ERR_BUS;
+}
+
 int oled_refresh_page(uint8_t page)
 {
   uint8_t chunk[OLED_CHUNK_BYTES];
@@ -320,21 +316,6 @@ int oled_refresh_page(uint8_t page)
   stats.pages++;
   status_note(OLED_OK);
   return OLED_OK;
-}
-
-int oled_refresh_next(uint8_t *page_out)
-{
-  uint8_t page = next_page;
-  int st;
-
-  next_page = (uint8_t)((next_page + 1U) % OLED_PAGES);
-  if (page_out != NULL)
-  {
-    *page_out = page;
-  }
-
-  st = oled_refresh_page(page);
-  return st;
 }
 
 int oled_refresh_all(void)

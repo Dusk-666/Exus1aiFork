@@ -24,6 +24,18 @@ typedef struct
   uint32_t saturated;  /* gyro samples at full scale since boot */
 } imu_stats_t;
 
+typedef struct
+{
+  uint32_t age_ms;
+  uint32_t ticks;
+  uint32_t skipped;
+  uint32_t read_errors;
+  int last_i2c_rc;
+} imu_outage_t;
+
+/* Outage counters since the last successful read. Caller holds a critical section. */
+void imu_get_outage(imu_outage_t *out);
+
 #define IMU_STALE_MS 100U
 #define IMU_READY_SAMPLES 3U
 

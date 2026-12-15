@@ -89,7 +89,6 @@
 #include "task.h"
 
 #include <math.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -243,13 +242,41 @@ static void guard_print_diag(const maze_guard_diag_t *d, uint32_t verdict_age_ms
  * anything else in the pipeline (planning, tracking, observation, replanning).
  *
  * Deliberately visible in telemetry and logs:
- *   - defaults to bypass for field testing;
+ *   - panel commands default to bypass for that run only;
  *   - toggled by an explicit console key ('u') that prints a loud warning;
  *   - reported in the 1 Hz block, so a log always shows which mode it ran in;
  *   - with the gate off the leg timeout is the only protection, so a leg that
  *     makes no progress is abandoned and replanned (see maze_run) instead of
  *     the car sitting against a wall until the battery dies. */
 static volatile uint8_t guard_bypass;
+static volatile uint8_t panel_bypass;
+static volatile uint8_t panel_dirty;
+static volatile uint8_t panel_pending;
+static volatile uint8_t panel_refused;
+static ui_config_t map_origin;
+
+#define PANEL_TX_SLOT 1U
+#define PANEL_OUTBOUND 1U
+#define PANEL_HOME 2U
+
+static uint8_t guard_is_bypassed(void)
+{
+  return panel_bypass || guard_bypass;
+}
+
+/* Capture before recovery can overwrite the evidence. BT TX formats the log. */
+static struct
+{
+  imu_outage_t outage;
+  i2c_imu_diag_t bus_diag;
+  uint32_t wait_timeouts;
+  uint32_t lock_timeouts;
+#if IMU_GAP_FILL
+  imu_gap_stats_t gap;
+  uint8_t fill_enabled;
+#endif
+  volatile uint8_t pending;
+} imu_stop_diag;
 
 /* For the Bluetooth NAV frame (telemetry.h): values owned by other tasks,
  * published as single aligned words (atomic on Cortex-M4). */
@@ -460,23 +487,6 @@ static void timing_check_late(uint32_t slot, uint32_t target_tick, uint32_t peri
 }
 
 /* ========================================================================== */
-/* small display helper                                                       */
-/* ========================================================================== */
-/* Fixed 6x8 cells, 21 columns.  A longer string is clipped by oled.c, which is
- * the behaviour we want for a status screen (no wrapping onto the next row). */
-static void oled_row(uint8_t row, const char *fmt, ...)
-{
-  char buf[24];
-  va_list ap;
-
-  va_start(ap, fmt);
-  (void)vsnprintf(buf, sizeof(buf), fmt, ap);
-  va_end(ap);
-
-  (void)oled_show_text(row, 0U, buf);
-}
-
-/* ========================================================================== */
 /* Q_Cmd sink (installed into bt_rx by app_rtos_init)                         */
 /* ========================================================================== */
 /* Collision-gate bypass, shared by the USB console key 'u' and the Bluetooth
@@ -485,9 +495,10 @@ static void oled_row(uint8_t row, const char *fmt, ...)
 static void guard_toggle_bypass(void)
 {
   if (recovering) return;
-  guard_bypass = (guard_bypass != 0U) ? 0U : 1U;
+  guard_bypass = !guard_is_bypassed();
+  panel_bypass = 0U;
 
-  if (guard_bypass != 0U)
+  if (guard_is_bypassed() != 0U)
   {
     maze_guard_arm(0U);
     dbg_printf("[guard] *** BYPASS ON - THE CAR WILL NOT STOP FOR OBSTACLES ***\r\n");
@@ -558,7 +569,7 @@ static int cmd_sink(const cmd_msg_t *msg)
     return BT_ERR_BUSY;
   if (msg->type == (uint8_t)CMD_TYPE_BYPASS)
   {
-    if ((msg->y_mm == 0) || ((msg->x_mm != 0) != (guard_bypass != 0U)))
+    if ((msg->y_mm == 0) || ((msg->x_mm != 0) != (guard_is_bypassed() != 0U)))
     {
       guard_toggle_bypass();   /* bare U toggles; U 0/1 only acts on a change */
     }
@@ -616,6 +627,7 @@ static int cmd_sink(const cmd_msg_t *msg)
     /* Cancel any queued target before waking PathGen. */
     taskENTER_CRITICAL();
     (void)osMessageQueueReset(q_cmd);
+    panel_pending = 0U;
     (void)osMessageQueueReset(q_path);
     nav_raise_stop();
     (void)osMessageQueuePut(q_cmd, msg, 0U, 0U);
@@ -635,6 +647,10 @@ static int cmd_sink(const cmd_msg_t *msg)
     if (osMessageQueueGet(q_cmd, &discarded, 0U, 0U) != osOK)
     {
       return BT_ERR_BUSY;
+    }
+    if (discarded.type == CMD_TYPE_MAZE && discarded.reserved)
+    {
+      panel_pending = 0U;
     }
     rtos_stats.q_cmd_overwrite++;
 
@@ -966,6 +982,19 @@ static void pid_motor_task(void *argument)
         guard_req_w_dps = 0.0f;
         (void)osMessageQueueReset(q_path);
         ogm_stream_arm(0U);
+        taskENTER_CRITICAL();
+        imu_get_outage(&imu_stop_diag.outage);
+        i2c_bus_get_imu_diag(&imu_stop_diag.bus_diag);
+        imu_stop_diag.wait_timeouts = rtos_stats.imu_wait_timeouts;
+        i2c_bus_stats_t bus;
+        i2c_bus_get_stats(&bus);
+        imu_stop_diag.lock_timeouts = bus.lock_timeouts;
+#if IMU_GAP_FILL
+        imu_gap_live_stats(&imu_stop_diag.gap);
+        imu_stop_diag.fill_enabled = imu_gap_live_enabled();
+#endif
+        imu_stop_diag.pending = 1U;
+        taskEXIT_CRITICAL();
         nav_raise_stop();
         dbg_printf("[imu] sample stale: stopped, OGM paused\r\n");
       }
@@ -1288,6 +1317,11 @@ static void imu_task(void *argument)
 #else
       int result = imu_sample_once();
 #endif
+      i2c_bus_imu_sample_result(result, nav_run_active && !nav_stopped_since(run_stop_snap));
+      if (panel_dirty && !panel_pending && !app_oled_refresh_paused() && !recovering)
+      {
+        (void)osThreadFlagsSet(t_oled, PANEL_TX_SLOT);
+      }
       uint32_t elapsed = osKernelGetTickCount() - began;
       uint32_t now = HAL_GetTick();
 
@@ -1993,9 +2027,9 @@ static void maze_run_continuous(void)
       maze_cont_reset();
       maze_cont_note_refused();
       scale_pct = (scale_pct * 60U) / 100U;
-      if (scale_pct < 40U)
+      if (scale_pct < 70U)
       {
-        scale_pct = 40U;
+        scale_pct = 70U;
       }
       maze_cont_set_speed_scale((float)scale_pct / 100.0f);
       cont_scale_pct = scale_pct;
@@ -2134,13 +2168,15 @@ static void maze_run(const cmd_msg_t *start, uint32_t stop_snap,const resume_ima
     if (nav_stopped_since(stop_snap)) { taskEXIT_CRITICAL(); goto done; }
     if (!im) resume_arm(&config,field.goal);
     guard_block_reported = 0U;
+    map_origin = config;
+    panel_bypass = start->reserved == PANEL_OUTBOUND || start->reserved == PANEL_HOME;
     nav_run_active = 1U;
     oled_needs_settle = 1U;
     nav_starting = 0U;
     ogm_stream_arm(1U);
-    maze_guard_arm((guard_bypass == 0U) ? 1U : 0U);
+    maze_guard_arm((guard_is_bypassed() == 0U) ? 1U : 0U);
     taskEXIT_CRITICAL();
-    if (guard_bypass == 0U)
+    if (guard_is_bypassed() == 0U)
     {
       guard_wait_first_verdict("the first path");
     }
@@ -2160,9 +2196,23 @@ done:
   maze_guard_arm(0U);
   guard_req_v_mm_s = 0.0f;
   guard_req_w_dps = 0.0f;
+  panel_bypass = 0U;
   nav_run_active = 0U;
   nav_starting = 0U;
   taskEXIT_CRITICAL();
+}
+
+static void reset_navigation_origin(void)
+{
+  (void)osMessageQueueReset(q_path);
+  nav_raise_stop();
+  path_note_aborted();
+  maze_guard_arm(0U);
+  /* The grid uses the old pose origin. */
+  ogm_forget();
+  g_pose_reset_req = 1U;
+  icp_reset_req = 1U;   /* the ICP reference is in the old frame */
+  dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero, maze map dropped\r\n");
 }
 
 static void path_task(void *argument)
@@ -2194,6 +2244,12 @@ static void path_task(void *argument)
     if (cmd.type == (uint8_t)CMD_TYPE_MAZE)
     {
       uint32_t stop_before_reset = nav_stop_snapshot();
+      if (cmd.reserved == PANEL_OUTBOUND)
+      {
+        reset_navigation_origin();
+        /* The reset raises exactly one STOP. A concurrent STOP must still win. */
+        stop_before_reset++;
+      }
 
       while ((g_pose_reset_req != 0U) && (nav_stopped_since(stop_before_reset) == 0U))
       {
@@ -2209,9 +2265,11 @@ static void path_task(void *argument)
         }
         else
         {
+          if (cmd.reserved) { panel_refused = 1U; }
           dbg_printf("[imu] start refused: waiting for fresh samples\r\n");
         }
       }
+      if (cmd.reserved) { panel_pending = 0U; }
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_STOP)
     {
@@ -2226,20 +2284,7 @@ static void path_task(void *argument)
     }
     else if (cmd.type == (uint8_t)CMD_TYPE_ZERO)
     {
-      /* Bluetooth counterpart of the console 'c' key, so an untethered run can
-       * be re-zeroed between attempts without a power cycle (which would cost
-       * a Bluetooth re-pair in front of the examiner).  Same order as 'c':
-       * stop first, then ask the Pose task - the only owner of the encoder
-       * totals - to zero, so a torn 32-bit total cannot happen. */
-      (void)osMessageQueueReset(q_path);
-      nav_raise_stop();
-      path_note_aborted();
-      maze_guard_arm(0U);
-      /* The grid uses the old pose origin. */
-      ogm_forget();
-      g_pose_reset_req = 1U;
-      icp_reset_req = 1U;   /* the ICP reference is in the old frame */
-      dbg_printf("[nav] ZERO: Q_Path cleared, pose + encoders will zero, maze map dropped\r\n");
+      reset_navigation_origin();
     }
     else
     {
@@ -2535,6 +2580,50 @@ static void bt_tx_task(void *argument)
     timing_begin(APP_TIMING_BT_TX, APP_PERIOD_SLOW_MS * 1000U);
 
     console_poll();
+    i2c_repair_report_t repair;
+    if (i2c_bus_take_repair(&repair))
+    {
+      dbg_printf("[imu] repair #%lu %s attempts=%u reset=%d clear=%d sample=%u elapsed=%lums\r\n",
+                 (unsigned long)repair.sequence, repair.reason, (unsigned)repair.attempts,
+                 repair.reset_rc, repair.clear_rc, (unsigned)repair.sampled,
+                 (unsigned long)repair.elapsed_ms);
+    }
+    if (imu_stop_diag.pending != 0U)
+    {
+      taskENTER_CRITICAL();
+      imu_outage_t outage = imu_stop_diag.outage;
+      i2c_imu_diag_t diag = imu_stop_diag.bus_diag;
+      uint32_t waits = imu_stop_diag.wait_timeouts;
+      uint32_t locks = imu_stop_diag.lock_timeouts;
+#if IMU_GAP_FILL
+      imu_gap_stats_t gap = imu_stop_diag.gap;
+      uint8_t fill_enabled = imu_stop_diag.fill_enabled;
+#endif
+      imu_stop_diag.pending = 0U;
+      taskEXIT_CRITICAL();
+      dbg_printf("[imu] outage age=%lums tim6=%lu missed=%lu read_err=%lu i2c=%d\r\n",
+                 (unsigned long)outage.age_ms, (unsigned long)outage.ticks,
+                 (unsigned long)outage.skipped, (unsigned long)outage.read_errors,
+                 outage.last_i2c_rc);
+      dbg_printf("[imu] I2C lock=%lu budget=%lu start=%lu wait=%lu irq=%lu last=%c\r\n",
+                 (unsigned long)diag.lock_fail, (unsigned long)diag.budget_fail,
+                 (unsigned long)diag.start_fail, (unsigned long)diag.wait_fail,
+                 (unsigned long)diag.irq_fail, diag.phase ? diag.phase : '-');
+      if (diag.phase)
+      {
+        dbg_printf("[imu] owner=0x%02X held=%luus HAL=%u err=0x%lX state=0x%02X busy=%u SDA=%u SCL=%u\r\n",
+                   (unsigned)diag.owner, (unsigned long)diag.hold_us, (unsigned)diag.status,
+                   (unsigned long)diag.error, (unsigned)diag.state, (unsigned)diag.busy,
+                   (unsigned)diag.sda, (unsigned)diag.scl);
+      }
+      dbg_printf("[imu] totals sem_timeout=%lu lock_timeout=%lu\r\n",
+                 (unsigned long)waits, (unsigned long)locks);
+#if IMU_GAP_FILL
+      dbg_printf("[imu] gap on=%u total filled=%lu unfilled=%lu long=%lu\r\n",
+                 (unsigned)fill_enabled, (unsigned long)gap.filled,
+                 (unsigned long)gap.unfilled, (unsigned long)gap.long_gaps);
+#endif
+    }
     slot++;
 
     /* The 20 Hz safety supervisor that used to run here (it could end a run and
@@ -2567,7 +2656,7 @@ static void bt_tx_task(void *argument)
        * counted by telemetry.c. */
       (void)telemetry_send_data(&sample, scan_frame,
                                 (int16_t)lroundf(p.x_mm), (int16_t)lroundf(p.y_mm),
-                                (uint8_t)((guard_bypass != 0U) ? 1U : 0U));
+                                (uint8_t)((guard_is_bypassed() != 0U) ? 1U : 0U));
     }
     else if ((slot % (APP_STATUS_PERIOD_MS / APP_PERIOD_SLOW_MS)) != 0U)
     {
@@ -2613,7 +2702,7 @@ static void bt_tx_task(void *argument)
       nv.pwm_r = b;
       nv.maze_state = (uint8_t)maze_state_letter(mzs.state);
       nv.planner = 'C';
-      nv.flags = (uint8_t)(((guard_bypass != 0U) ? 0x01U : 0U) |
+      nv.flags = (uint8_t)(((guard_is_bypassed() != 0U) ? 0x01U : 0U) |
                            ((s.saturated != 0U) ? 0x02U : 0U) |
                            ((pp.heading_src != 0U) ? 0x04U : 0U) |
                            ((maze_guard_armed() != 0U) ? 0x08U : 0U) |
@@ -2798,7 +2887,7 @@ static void status_line_1hz(void)
              (unsigned)APP_Q_CMD_LEN,
              (unsigned long)mz.guard_us_max,
              (int)mz.guard_result,
-             (guard_bypass != 0U) ? " BP" : "");
+             (guard_is_bypassed() != 0U) ? " BP" : "");
 
   /* ---- line 2: pose, Q_Path, path progress, maze ----------------------- */
   h10 = (int32_t)lroundf(p.heading_deg * 10.0f);
@@ -2946,77 +3035,22 @@ static void status_line_1hz(void)
 /* ========================================================================== */
 /* UI: four keys + the OLED configuration page (Task 8 owns the panel)        */
 /* ========================================================================== */
-/* The editor itself (menu.c) is HAL-free; this block is the glue: poll the
- * keys, feed the events, push only the rows that changed, and act on the
- * menu's decision.
- *
- * THE I2C BUDGET: a full frame is 8 pages x ~1.5 ms = ~12 ms of bus time.  The
- * status page can afford one page per slot because it changes slowly, but a
- * menu must react to a keypress immediately - so a changed row is pushed right
- * away, capped at UI_PUSH_MAX_PAGES per slot.  Entering the page therefore
- * takes at most two slots (100 ms) instead of holding the bus for 12 ms in one
- * go, which is what would push an IMU sample (100 Hz, same bus) out of its
- * deadline. */
-#define UI_PAGE_STATUS   0U
-#define UI_PAGE_CONFIG   1U
-#define UI_PAGE_FEATURES 2U
-static uint8_t ui_feature_selected;
-#define UI_PUSH_MAX_PAGES 3U
-
-static menu_t  ui_menu;
-static uint8_t ui_page;
-static uint8_t ui_status_dirty;                       /* redraw the whole status page */
-static char    ui_shown[MENU_LINES][MENU_LINE_LEN + 1U];   /* last pushed text */
-
-/* Push at most UI_PUSH_MAX_PAGES changed rows.  ui_shown is only updated for the
- * rows actually pushed, so the rest go out on the next slot. */
-static void ui_panel_push(void)
-{
-  uint8_t row;
-  uint8_t pushed = 0U;
-
-  for (row = 0U; (row < MENU_LINES) && (pushed < UI_PUSH_MAX_PAGES); row++)
-  {
-    if (strncmp(ui_shown[row], ui_menu.line[row], MENU_LINE_LEN) == 0)
-    {
-      continue;
-    }
-    (void)oled_show_text(row, 0U, ui_menu.line[row]);
-    (void)oled_refresh_page(row);
-    memcpy(ui_shown[row], ui_menu.line[row], MENU_LINE_LEN + 1U);
-    pushed++;
-  }
-}
-
-static void ui_invalidate(void)
-{
-  uint8_t row;
-
-  for (row = 0U; row < MENU_LINES; row++)
-  {
-    ui_shown[row][0] = '\0';
-  }
-}
-
-static void ui_enter_config(void)
-{
-  menu_init(&ui_menu, ui_config_get());
-  ui_page = UI_PAGE_CONFIG;
-  ui_invalidate();   /* every row is new: pushed 3 per slot, so 2-3 slots */
-  dbg_printf("[ui] config page: %s %ux%u %umm start %u,%u exit %u,%u\r\n",
-             ui_config_preset_name(ui_menu.cfg.preset),
-             (unsigned)ui_menu.cfg.cols, (unsigned)ui_menu.cfg.rows,
-             (unsigned)ui_menu.cfg.cell_mm,
-             (unsigned)ui_menu.cfg.start_col, (unsigned)ui_menu.cfg.start_row,
-             (unsigned)ui_menu.cfg.goal_col, (unsigned)ui_menu.cfg.goal_row);
-}
+static menu_t ui_menu;
+static panel_t panel;
+static uint8_t advanced;
+static const char *panel_notice;
+static char ui_shown[MENU_LINES][MENU_LINE_LEN];
 
 static void ui_leave_config(void)
 {
-  ui_page = UI_PAGE_STATUS;
-  ui_status_dirty = 1U;
+  advanced = 0U;
+  panel.editing = 0U;
+  panel.more = 0U;
+  panel.item = PANEL_START;
+  panel_notice = NULL;
 }
 
+/* The existing advanced map editor still owns flash persistence. */
 /* Validate and persist the edited parameters.  Does NOT start a run any more
  * (2026-12-06): saving and driving away were one key press, so a config edit
  * on the bench could make the car leave the table.  Motion starts from ONE
@@ -3056,7 +3090,7 @@ static void ui_commit_config(void)
   dbg_printf("[ui] flash persistence disabled, RAM only\r\n");
 #endif
 
-  dbg_printf("[ui] config %ux%u %umm start %u,%u exit %u,%u %s - press OK to start\r\n",
+  dbg_printf("[ui] config %ux%u %umm start %u,%u exit %u,%u %s\r\n",
              (unsigned)committed->cols, (unsigned)committed->rows,
              (unsigned)committed->cell_mm,
              (unsigned)committed->start_col, (unsigned)committed->start_row,
@@ -3066,146 +3100,171 @@ static void ui_commit_config(void)
   ui_leave_config();
 }
 
-/* Start a run with the stored configuration - the same message a bare 'M'
- * produces, so the panel and the radio share one path. */
-static void ui_start_run(void)
+static void panel_run(uint8_t returning)
 {
-  const ui_config_t *uc = ui_config_get();
-  cmd_msg_t cmd;
-
-  memset(&cmd, 0, sizeof(cmd));
-  cmd.type = (uint8_t)CMD_TYPE_MAZE;
-
-  if (cmd_sink(&cmd) != BT_OK)
+  const ui_config_t *cfg = ui_config_get();
+  if (returning && (!ogm_version() || cfg->start_col != map_origin.start_col ||
+                    cfg->start_row != map_origin.start_row || cfg->heading != map_origin.heading ||
+                    cfg->cell_mm != map_origin.cell_mm || cfg->cols != map_origin.cols ||
+                    cfg->rows != map_origin.rows))
   {
-    dbg_printf("[ui] run not queued: command buffer full\r\n");
+    panel_notice = "No map - use GO";
     return;
   }
-  dbg_printf("[ui] run queued: %s %ux%u %umm exit %u,%u\r\n",
-             ui_config_preset_short(uc->preset),
-             (unsigned)uc->cols, (unsigned)uc->rows, (unsigned)uc->cell_mm,
-             (unsigned)uc->goal_col, (unsigned)uc->goal_row);
+  if (!imu_ready())
+  {
+    panel_notice = "IMU not ready";
+    return;
+  }
+  cmd_msg_t cmd = { .type = CMD_TYPE_MAZE,
+                    .reserved = returning ? PANEL_HOME : PANEL_OUTBOUND,
+                    .x_mm = returning ? cfg->start_col : cfg->goal_col,
+                    .y_mm = returning ? cfg->start_row : cfg->goal_row };
+  taskENTER_CRITICAL();
+  if (nav_starting || nav_run_active || recovering || oled_needs_settle ||
+      osMessageQueueGetCount(q_cmd) != 0U)
+  {
+    taskEXIT_CRITICAL();
+    panel_notice = "Command busy";
+    return;
+  }
+  panel_pending = 1U;
+  int rc = cmd_sink(&cmd);
+  taskEXIT_CRITICAL();
+  if (rc != BT_OK)
+  {
+    panel_pending = 0U;
+    panel_notice = "Command busy";
+  }
 }
 
-/* Brief section 5e, "return to origin": run back to the START cell.
- *
- * It is the same message 'M <start col> <start row>' produces, so nothing new
- * happens in the planner - what makes it a RETURN is that the pose is not
- * zeroed, so maze_begin() carries the map over (maze.h, "the map survives a
- * run").  That is also why the goal has to be the configured start cell and not
- * (0, 0): the start cell is where the pose origin sits. */
-static void ui_start_return(void)
+static void panel_stop(void)
 {
-  const ui_config_t *uc = ui_config_get();
-  cmd_msg_t cmd;
-
-  memset(&cmd, 0, sizeof(cmd));
-  cmd.type = (uint8_t)CMD_TYPE_MAZE;
-  cmd.x_mm = (int16_t)uc->start_col;
-  cmd.y_mm = (int16_t)uc->start_row;
-
-  if (cmd_sink(&cmd) != BT_OK)
-  {
-    dbg_printf("[ui] return not queued: command buffer full\r\n");
-    return;
-  }
-  dbg_printf("[ui] return-to-origin queued: goal %u,%u (the map is kept)\r\n",
-             (unsigned)uc->start_col, (unsigned)uc->start_row);
+  cmd_msg_t stop = { .type = CMD_TYPE_STOP };
+  (void)cmd_sink(&stop);
+  ui_leave_config();
+  dbg_printf("[ui] STOP from panel\r\n");
 }
 
 static void ui_handle_buttons(void)
 {
   btn_id_t key;
-  uint8_t  ev;
-
-  while (buttons_pop(&key, &ev) != 0U)
+  uint8_t ev;
+  if (panel_refused)
   {
-    if (ui_page != UI_PAGE_STATUS && (nav_starting || nav_run_active || recovering))
+    panel_refused = 0U;
+    panel_notice = "IMU not ready";
+  }
+  while (buttons_pop(&key, &ev))
+  {
+    if (nav_starting || nav_run_active || recovering || panel_pending || oled_needs_settle)
     {
-      ui_leave_config();
+      if (ev == BTN_EV_DOWN && (key == BTN_SEL || key == BTN_OK)) { panel_stop(); }
+      continue;
     }
-    if (ui_page == UI_PAGE_FEATURES && ev != BTN_EV_DOWN) { continue; }
-    if (ui_page == UI_PAGE_FEATURES)
+    if (advanced)
     {
-      if (key == BTN_PREV || key == BTN_NEXT) { ui_feature_selected ^= 1U; }
+      menu_key(&ui_menu, key, ev);
+      uint8_t action = menu_take_action(&ui_menu);
+      if (action == MENU_ACTION_SAVE_START) { ui_commit_config(); }
+      else if (action == MENU_ACTION_CANCEL) { ui_leave_config(); }
+      continue;
+    }
+    if (ev != BTN_EV_DOWN) { continue; }
+    panel_notice = NULL;
+    if (panel.editing)
+    {
+      if (key == BTN_OK) { panel.editing = 0U; }
       else if (key == BTN_SEL)
       {
-        if (ui_feature_selected)
+        taskENTER_CRITICAL();
+        int rc = (nav_starting || nav_run_active || recovering || panel_pending) ?
+                 BT_ERR_BUSY : ui_config_commit(&ui_menu.cfg);
+        taskEXIT_CRITICAL();
+        if (rc == UI_CONFIG_OK) { panel.editing = 0U; }
+        else { panel_notice = ui_config_error_text(rc); }
+      }
+      else { menu_key(&ui_menu, key, ev); }
+    }
+    else if (key == BTN_PREV || key == BTN_NEXT)
+    {
+      panel_move(&panel, key);
+    }
+    else if (key == BTN_OK)
+    {
+      if (panel.more) { panel.more = 0U; }
+      else { panel_stop(); }
+    }
+    else if (key == BTN_SEL)
+    {
+      if (panel.more)
+      {
+        if (panel.option == 0U)
         {
-          (void)feature_set('I', !feature_imu_enabled());
+          if (feature_set('E', !escape_enabled) != BT_OK) { panel_notice = "Escape busy"; }
         }
         else
         {
-          (void)feature_set('E', !escape_enabled);
+          menu_init(&ui_menu, ui_config_get());
+          advanced = 1U;
         }
       }
-      else if (key == BTN_OK) { ui_leave_config(); }
-    }
-    else if (ui_page == UI_PAGE_CONFIG)
-    {
-      menu_key(&ui_menu, key, ev);
-    }
-    else if (key == BTN_NEXT && ev == BTN_EV_DOWN && !nav_run_active && !nav_starting)
-    {
-      ui_page = UI_PAGE_FEATURES;
-      ui_feature_selected = 0U;
-      ui_invalidate();
-    }
-    else if ((key == BTN_OK) && (ev == BTN_EV_LONG))
-    {
-      /* Hold OK to configure.  Four keys have to carry start, stop, mode and
-       * editing, so the status page uses: short OK = start, long OK = setup,
-       * short SEL = stop.  The legend on the panel says so. */
-      ui_enter_config();
-    }
-    else if ((key == BTN_OK) && (ev == BTN_EV_DOWN))
-    {
-      ui_start_run();
-    }
-    else if ((key == BTN_PREV) && (ev == BTN_EV_DOWN))
-    {
-      /* Status page only: PREV has no meaning outside the editor, so it carries
-       * the "return to origin" function brief 5e asks for.  Nothing is zeroed,
-       * so the run inherits the map - which is the whole point of a return. */
-      ui_start_return();
-    }
-    else if ((key == BTN_SEL) && (ev == BTN_EV_DOWN))
-    {
-      /* The emergency stop has to be one unambiguous press from the panel:
-       * reuse the same message a Bluetooth 'S' produces, so the planner, the
-       * controller and the guard all take the path they already know. */
-      cmd_msg_t stop;
-
-      memset(&stop, 0, sizeof(stop));
-      stop.type = (uint8_t)CMD_TYPE_STOP;
-      (void)cmd_sink(&stop);
-      dbg_printf("[ui] STOP from the panel\r\n");
-    }
-    else
-    {
-      /* PREV/NEXT have no meaning outside the editor (the potentiometer will
-       * take the speed trim in WP6). */
+      else if (panel.item <= PANEL_HEADING)
+      {
+        static const uint8_t fields[] = { MENU_ITEM_START, MENU_ITEM_GOAL, MENU_ITEM_HEADING };
+        menu_init(&ui_menu, ui_config_get());
+        ui_menu.item = fields[panel.item];
+        panel.editing = 1U;
+      }
+      else if (panel.item == PANEL_IMU)
+      {
+        if (feature_set('I', !feature_imu_enabled()) != BT_OK) { panel_notice = "IMU fill rejected"; }
+      }
+      else if (panel.item == PANEL_MORE)
+      {
+        panel.more = 1U;
+        panel.option = 0U;
+      }
+      else { panel_run(panel.item == PANEL_RETURN); }
     }
   }
+}
 
-  if (ui_page == UI_PAGE_CONFIG)
+static void panel_prepare(void)
+{
+  if (advanced) { menu_render(&ui_menu); }
+  else
   {
-    uint8_t action = menu_take_action(&ui_menu);
+    if (!panel.editing) { ui_menu.cfg = *ui_config_get(); }
+    panel_render(&panel, &ui_menu, feature_imu_enabled(), escape_enabled, panel_notice);
+  }
+  panel_dirty = 0U;
+  for (unsigned row = 0; row < MENU_LINES; row++)
+  {
+    char *line = ui_menu.line[row];
+    size_t n = strlen(line);
+    memset(line + n, ' ', MENU_LINE_LEN - n);
+    if (memcmp(line, ui_shown[row], MENU_LINE_LEN)) { panel_dirty = 1U; }
+  }
+}
 
-    if (action == (uint8_t)MENU_ACTION_SAVE_START)
+/* A single independently addressed patch per IMU slot. */
+static void panel_push_chunk(void)
+{
+  for (uint8_t row = 0U; row < MENU_LINES; row++)
+  {
+    for (uint8_t col = 0U; col < MENU_LINE_LEN; col++)
     {
-      ui_commit_config();   /* save only; OK on the status page starts the run */
-    }
-    else if (action == (uint8_t)MENU_ACTION_CANCEL)
-    {
-      dbg_printf("[ui] config cancelled, stored values kept\r\n");
-      ui_leave_config();
-    }
-    else
-    {
-      /* nothing pending */
+      const char *src = &ui_menu.line[row][col];
+      char *dst = &ui_shown[row][col];
+      if (*src == *dst) { continue; }
+      uint8_t count = MENU_LINE_LEN - col;
+      if (count > OLED_TEXT_CHUNK) { count = OLED_TEXT_CHUNK; }
+      if (oled_write_chars(row, col, src, count) == OLED_OK) { memcpy(dst, src, count); }
+      return;
     }
   }
+  panel_dirty = 0U;
 }
 
 static void oled_task(void *argument)
@@ -3214,14 +3273,12 @@ static void oled_task(void *argument)
   uint32_t slot = 0U;
   (void)argument;
 
+  memset(ui_shown, ' ', sizeof(ui_shown));
   dbg_task_started("oled", APP_PERIOD_SLOW_MS, APP_PRIO_OLED, APP_STK_OLED);
 
   for (;;)
   {
-    uint8_t page = 0U;
     pose_t p;
-    i2c_bus_stats_t bs;
-    maze_stats_t mz;
 
     tick += APP_PERIOD_SLOW_MS;
     timing_begin(APP_TIMING_OLED, APP_PERIOD_SLOW_MS * 1000U);
@@ -3233,15 +3290,7 @@ static void oled_task(void *argument)
     buttons_probe_report(HAL_GetTick());
     ui_handle_buttons();
 
-    /* The editor is a setup screen: while a maze run is armed, SEL means "next
-     * field" instead of "stop", so a running car must never sit behind a menu.
-     * A run started over Bluetooth therefore closes the editor immediately. */
-    if (ui_page != UI_PAGE_STATUS && (nav_starting || nav_run_active))
-    {
-      dbg_printf("[ui] a run started - leaving the config page\r\n");
-      ui_leave_config();
-    }
-
+    if (nav_starting || nav_run_active || recovering) { ui_leave_config(); }
     pose_get(&p);
     int16_t pwm_left, pwm_right;
     motor_get_output(&pwm_left, &pwm_right);
@@ -3252,71 +3301,12 @@ static void oled_task(void *argument)
     {
       oled_needs_settle = 0U;
     }
-    oled_rendering = !app_oled_refresh_paused() && !recovering;
     taskEXIT_CRITICAL();
-
-    if (!oled_rendering)
+    if (!app_oled_refresh_paused() && !recovering && !panel_pending && oled_is_present())
     {
-      /* Keep the key poll and diagnostics alive while the panel is frozen. */
+      panel_prepare();
     }
-    else if (ui_page == UI_PAGE_FEATURES)
-    {
-      for (unsigned row = 0; row < MENU_LINES; ++row)
-      {
-        memset(ui_menu.line[row], ' ', MENU_LINE_LEN);
-        ui_menu.line[row][MENU_LINE_LEN] = '\0';
-      }
-      memcpy(ui_menu.line[0], "FEATURES", 8);
-      memcpy(ui_menu.line[1], ui_feature_selected ? " Escape " : ">Escape ", 8);
-      memcpy(ui_menu.line[2], ui_feature_selected ? ">IMU fill " : " IMU fill ", 10);
-      memcpy(ui_menu.line[1] + 8, escape_enabled ? "ON " : "OFF", 3);
-      memcpy(ui_menu.line[2] + 10, feature_imu_enabled() ? "ON " : "OFF", 3);
-      memcpy(ui_menu.line[7], "K3=SET K4=BACK", 14);
-      ui_panel_push();
-    }
-    else if (ui_page == UI_PAGE_CONFIG)
-    {
-      menu_render(&ui_menu);
-      ui_panel_push();
-    }
-    else
-    {
-      pose_get(&p);
-      i2c_bus_get_stats(&bs);
-      maze_get_stats(&mz);
-
-      /* One page per slot: 8 slots = 400 ms for a full frame, which is why the
-       * content must be a status screen and not a live trace. */
-      oled_row(0U, "NAV %c NEXT=EXTRAS", maze_state_letter(mz.state));
-      oled_row(1U, "X%6ld Y%6ld", (long)lroundf(p.x_mm), (long)lroundf(p.y_mm));
-      oled_row(2U, "H%6ld QP%3lu", (long)lroundf(p.heading_deg),
-               (unsigned long)osMessageQueueGetCount(q_path));
-      oled_row(3U, "MAP %ux%u %umm", (unsigned)ui_config_get()->cols,
-               (unsigned)ui_config_get()->rows,
-               (unsigned)ui_config_get()->cell_mm);
-      oled_row(4U, "I2C ok%lu e%lu", (unsigned long)bs.ok, (unsigned long)bs.err);
-      oled_row(5U, "OLED %s", (oled_is_present() != 0U) ? "ok" : "absent");
-      oled_row(6U, "H src %s", p.heading_src == 2U ? "gap" : (p.heading_src == 0U ? "gyro" : "wheel"));
-      oled_row(7U, "OK=GO SEL=STOP ^HOME");
-
-      if (ui_status_dirty != 0U)
-      {
-        /* Coming back from the config page: push the whole status frame once
-         * (a one-off setup-screen refresh, ~12 ms, car parked) instead of
-         * letting it trickle in over 400 ms. */
-        ui_status_dirty = 0U;
-        (void)oled_refresh_all();
-        page = 0U;
-      }
-      else
-      {
-        /* A missing panel is not an error here: oled.c returns OLED_ERR_ABSENT
-         * and the framebuffer stays usable, so the code is identical either way. */
-        (void)oled_refresh_next(&page);
-      }
-    }
-
-    oled_rendering = 0U;
+    else { panel_dirty = 0U; }
     slot++;
 
     if ((slot % (APP_STATUS_PERIOD_MS / APP_PERIOD_SLOW_MS)) == 0U)
@@ -3326,6 +3316,18 @@ static void oled_task(void *argument)
 
     wdg_checkin(WDG_TASK_OLED);
     timing_end(APP_TIMING_OLED);
+    while (panel_dirty && !app_oled_refresh_paused() && !recovering && !panel_pending)
+    {
+      int32_t remaining = (int32_t)(tick - osKernelGetTickCount());
+      if (remaining <= 5) { break; }
+      uint32_t flags = osThreadFlagsWait(PANEL_TX_SLOT, osFlagsWaitAny, (uint32_t)remaining);
+      if ((flags & osFlagsError) || (int32_t)(tick - osKernelGetTickCount()) <= 5) { break; }
+      taskENTER_CRITICAL();
+      oled_rendering = !app_oled_refresh_paused() && !recovering && !panel_pending;
+      taskEXIT_CRITICAL();
+      if (oled_rendering) { panel_push_chunk(); }
+      oled_rendering = 0U;
+    }
     osDelayUntil(tick);
     timing_check_late(APP_TIMING_OLED, tick, APP_PERIOD_SLOW_MS);
   }

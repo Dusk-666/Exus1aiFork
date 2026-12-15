@@ -313,11 +313,6 @@ function updateDom() {
   updateIcpControls();
   $("btn-stop").disabled = false;           // stop always works
   document.querySelector('#quick [data-cmd="S"]').disabled = false;
-  const guardKnown = S.nav_frames > 0;
-  $("btn-guard-enabled").disabled = !S.bench || !S.link_up || !guardKnown || !!S.nav?.run;
-  $("btn-guard-bypass").disabled = !S.bench || !S.link_up || !guardKnown || !!S.nav?.run;
-  $("btn-guard-enabled").classList.toggle("on", guardKnown && !S.bypass);
-  $("btn-guard-bypass").classList.toggle("on", guardKnown && !!S.bypass);
   {
     const t = readTask();
     $("q-goal").textContent = t.err ? "M 终点" : `M ${t.goal[0]} ${t.goal[1]}`;
@@ -378,7 +373,6 @@ function updateNav(n) {
   set("d-wu", `${n.windup} / ${n.pivot_holds}`);
   set("d-plan", `${n.plan_us} / ${n.plan_us_max} µs`, n.plan_us_max > 50000);
   set("d-q", `${n.q_path} / ${n.scale_pct}%`, n.scale_pct < 100);
-  set("d-guard", n.bypass ? "旁路模式" : (n.guard_armed ? "防撞门已布防" : "防撞门"), n.bypass);
   set("d-vw", `${n.v} mm/s · ${n.w.toFixed(1)} °/s`);
   if (n.wall_l !== undefined) {
     const mm = (v) => (v ? `${v}` : "—");
@@ -402,7 +396,7 @@ function updateLog() {
   if (lines.length !== lastLogLen || tail !== lastLogTail) {
     lastLogLen = lines.length; lastLogTail = tail;
     const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-    const cls = (t) => /veto|why r|refused|no route|fail|giving up|never|timeout|BYPASS ON|error|watchdog|wd verdict/i.test(t) ? "w"
+    const cls = (t) => /veto|why r|refused|no route|fail|giving up|never|timeout|error|watchdog|wd verdict/i.test(t) ? "w"
       : /goal .*reached|DONE|finished/i.test(t) ? "g" : /\[cont\]|\[plan\]/.test(t) ? "c" : "";
     const el = $("btlog");
     el.innerHTML = lines.length
@@ -560,16 +554,6 @@ $("btn-zero").addEventListener("click", () => {
 }));
 ["gc", "gr"].forEach((id) => $(id).addEventListener("input", refreshTask));
 refreshTask();
-$("btn-guard-enabled").addEventListener("click", () => {
-  if (S && !S.bypass) return;
-  cmd("raw", { text: "U 0" });
-});
-$("btn-guard-bypass").addEventListener("click", () => {
-  if (S && S.bypass) return;
-  if (!confirm("切换到旁路模式？小车将不再因障碍触发防撞停车。继续？")) return;
-  cmd("raw", { text: "U 1" });
-});
-
 // ---- command line ------------------------------------------------------------
 // Same grammar as the firmware (Core/Src/bt_protocol.c); the server checks again.
 function checkCmd(text) {
@@ -597,10 +581,6 @@ function checkCmd(text) {
     }
     return { err: "O 列 行 朝向（0=北、1=东、2=南、3=西）" };
   }
-  if (k === "U") {
-    if (p.length === 2 && (p[1] === "0" || p[1] === "1")) return { line: `U ${p[1]}` };
-    return { err: "U 的写法：U 0（防撞门）或 U 1（旁路模式）" };
-  }
   if (k === "X") {
     if (p.length === 3 && ["E", "I"].includes(p[1]) && ["0", "1"].includes(p[2])) {
       return { line: p.join(" ") };
@@ -617,20 +597,19 @@ function checkCmd(text) {
     return { err: "V 的写法：V（查询）或 V 速度，例如 V 180" };
   }
   if (k === "G") return { err: "G 已随逐段导航删除，请用 M 列 行" };
-  return { err: `小车不认识 ${k}，可用：S Z M O U X V P ?` };
+  return { err: `小车不认识 ${k}，可用：S Z M O X V P ?` };
 }
 
 const HIST_KEY = "amr_cmd_hist";
 let hist = [];
 try { hist = JSON.parse(localStorage.getItem(HIST_KEY) || "[]"); } catch (e) { hist = []; }
+hist = hist.filter((line) => !/^U(?:\s|$)/i.test(line.trim()));
 let histPos = hist.length;
 
 async function sendLine(text) {
   const c = checkCmd(text);
   if (c.err) { say(c.err, true); $("cmd-in").classList.add("bad"); return false; }
   if (c.line !== "S" && S && !S.bench) { say("先打开右上角的台架控制开关（S 停车不需要）", true); return false; }
-  if (c.line === "U 1" && (!S || !S.bypass) &&
-      !confirm("切换到旁路模式？小车将不再因障碍触发防撞停车。继续？")) return false;
   if (c.line === "Z" && !confirm("Z 会清零位姿并清掉地图。继续？")) return false;
   if (hist[hist.length - 1] !== c.line) {
     hist.push(c.line);

@@ -77,7 +77,7 @@ typedef enum
 typedef struct
 {
   uint8_t  type;       /* cmd_type_t                                  */
-  uint8_t  reserved;   /* 0; keeps x_mm 2-byte aligned                */
+  uint8_t  reserved;   /* 0 on wire; local maze source                */
   int16_t  x_mm;       /* + right, command parameter                   */
   int16_t  y_mm;       /* + forward, command parameter                 */
   uint16_t reserved2;  /* 0; pads the message to 8 bytes              */

@@ -45,6 +45,7 @@
 #define PSM_LOS_MAX_SPAN       16U     /* shortcut at most this many vertices */
 /* Clearance from the round chassis centre to occupied OGM cells. */
 #define PSM_WALL_MM 120.0f
+#define PSM_START_WALL_MM 50.0f  /* start_blocked threshold at the current pose */
 #define PSM_BODY_FORWARD_MM 45.0f
 
 #define PSM_EXEMPT_MM          120.0f  /* psm_cost: ignore cells this close to
@@ -88,7 +89,8 @@ int psm_build(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
  * same floor, from snapping the car onto its own return leg.  *dist_mm may be
  * NULL.  Returns `from` for an empty range. */
 /* Check clearance from the chassis centre for a given axle position and heading. */
-uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy);
+uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy,
+                  float clearance_mm);
 
 int psm_build_without_shortcuts(const astar_grid_t *g, const astar_point_t *poly,
                                 uint16_t n, psm_point_t *out, uint16_t cap,
@@ -101,7 +103,7 @@ uint16_t psm_project(const psm_point_t *p, uint16_t n, uint16_t from,
 uint32_t psm_length(const psm_point_t *p, uint16_t n, uint16_t from);
 
 /* A*-consistent cost of the path from `from` to the end on grid g: length with
- * unknown samples weighted ASTAR_COST_UNKNOWN.  PSM_COST_BLOCKED if any sample
+ * samples weighted by the grid's unknown and wall costs. PSM_COST_BLOCKED if any sample
  * (outside PSM_EXEMPT_MM of (ex, ey) and of the path's end) is blocked or off
  * the grid.  Used for hysteresis: "is the path I am on still good?" */
 uint32_t psm_cost(const astar_grid_t *g, const psm_point_t *p, uint16_t n,
@@ -112,7 +114,8 @@ uint32_t psm_cost(const astar_grid_t *g, const psm_point_t *p, uint16_t n,
  * ends_at_goal, which is PATH_FLAG_FINAL (plain law + braking).  v_cap holds a
  * braking profile to the last emitted point - so a planner that stops
  * refreshing leaves a car that slows to a halt, not one that hits the end of
- * its queue at full speed - scaled by v_scale (0..1, the guard governor).
+ * its queue at full speed. The profile also caps speed through bends at 50% of
+ * cruise and applies the v_scale limit (0..1, the governor).
  * Returns the number of messages written. */
 uint16_t psm_horizon(const psm_point_t *p, uint16_t n, uint16_t from,
                      uint8_t ends_at_goal, float v_scale,

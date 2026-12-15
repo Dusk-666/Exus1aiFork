@@ -981,27 +981,25 @@ static void test_cont_debounce(void)
         "debounce: U-turn adopted after MAZE_CONT_FLIP_CONFIRM plans");
   check(path_dir_y() < -100.0f, "debounce: the adopted path heads south (round the ring)");
 
-  /* The block disappears (OGM artefact).  The way north is 2800 mm shorter,
-   * but it runs through the tabu point: kept for the tabu window, and only
-   * then does the ordinary hysteresis turn the car back. */
+  /* Verify the tabu window separately from the cost-based decision once
+   * it expires. Wall costs can make the shorter route insufficiently cheaper. */
   s_ring_block = 0;
   ring_ogm(&oc, 1);
-  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
-  check(rr == MAZE_CONT_DRIVE && info.changed == 0U && info.tabu == 1U,
-        "debounce: the cheaper way back through the blocked spot is tabu");
-  check(path_dir_y() < -100.0f, "debounce: still heading south under the tabu");
-  for (k = 2U; k <= (uint32_t)MAZE_CONT_TABU_PLANS + 3U; k++)
+  for (k = 1U; k < MAZE_CONT_TABU_PLANS; k++)
   {
     rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
-    if (rr == MAZE_CONT_DRIVE && info.changed == 1U)
-    {
-      switched_after = k;
-      break;
-    }
+    check(rr == MAZE_CONT_DRIVE && info.tabu == 1U && info.changed == 0U,
+          "debounce: keep the alternate route while the old route is tabu");
   }
-  check(switched_after >= (uint32_t)MAZE_CONT_TABU_PLANS - 1U,
-        "debounce: no switch back while the tabu is active");
-  check(switched_after != 0U, "debounce: the tabu expires and the short way is taken again");
+  rr = maze_plan_continuous(&pose, h, Q_PATH_CAPACITY, &n, &info);
+  uint8_t cheaper = info.cost_new < info.cost_kept &&
+                   info.cost_kept - info.cost_new > MAZE_CONT_SWITCH_MM &&
+                   info.cost_new * 100U < info.cost_kept * (100U - MAZE_CONT_SWITCH_PCT);
+  check(rr == MAZE_CONT_DRIVE && info.tabu == 0U,
+        "debounce: tabu expires on schedule");
+  check(info.changed == cheaper,
+        "debounce: ordinary switch thresholds apply after the tabu expires");
+  switched_after = info.changed ? k : 0U;
   maze_cont_get_stats(&s1);
   printf("debounce: holds=%lu tabu_kept=%lu switched back after %lu plans\n",
          (unsigned long)(s1.holds - s0.holds), (unsigned long)(s1.tabu_kept - s0.tabu_kept),

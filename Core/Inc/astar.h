@@ -28,12 +28,8 @@
  *
  * INFLATION
  * ---------
- * An occupied 50 mm cell blocks every planning cell whose 2x2 OGM footprint is
- * within ASTAR_INFLATE_OGM_CELLS (3 cells = 150 mm) of it.  That is the robot
- * radius (100 mm) plus clearance (20 mm), rounded up to the OGM grid; the guard
- * uses the same 150 mm.  150 mm is exactly the self-occlusion radius measured
- * on the chassis (maze.h MAZE_SELF_RANGE_MM), which is not a coincidence: the
- * two numbers describe the same body.
+ * An occupied OGM cell marks planning cells within the 150 mm outer band
+ * as high cost. The 50 mm inner band marks cells as blocked.
  * -------------------------------------------------------------------------- */
 
 #ifndef ASTAR_H
@@ -48,7 +44,7 @@
 #define ASTAR_MAX_CELLS            (ASTAR_MAX_SIDE * ASTAR_MAX_SIDE)
 
 /* Inflation radius, in 50 mm OGM cells: 3 cells = 150 mm. */
-#define ASTAR_INFLATE_OGM_CELLS    5U
+#define ASTAR_INFLATE_OGM_CELLS    3U
 
 /* Inner radius for hard blocking: 1 cell = 50 mm (true obstacle buffer). */
 #define ASTAR_INFLATE_INNER_CELLS  1U
@@ -57,7 +53,6 @@
  * (the cheapest possible step). */
 #define ASTAR_COST_FREE            1U
 #define ASTAR_COST_UNKNOWN         3U
-#define ASTAR_COST_HIGH            50U   /* inflation zone: passable but expensive */
 
 typedef enum
 {
@@ -76,9 +71,9 @@ typedef struct
   uint16_t cols;       /* 1..ASTAR_MAX_SIDE */
   uint16_t rows;
   uint8_t  from_ogm;   /* use the underlying map for path clearance */
-  /* Bitmaps, one bit per cell, row-major.  blocked wins over high_cost wins over unknown. */
+  /* Bitmaps, one bit per cell, row-major.  blocked wins over wall cost and unknown. */
   uint8_t  blocked[(ASTAR_MAX_CELLS + 7U) / 8U];
-  uint8_t  high_cost[(ASTAR_MAX_CELLS + 7U) / 8U];
+  uint8_t  wall_cost[ASTAR_MAX_CELLS];
   uint8_t  unknown[(ASTAR_MAX_CELLS + 7U) / 8U];
 } astar_grid_t;
 
@@ -115,10 +110,9 @@ int astar_grid_set(astar_grid_t *g, uint16_t col, uint16_t row,
 uint8_t astar_grid_blocked(const astar_grid_t *g, uint16_t col, uint16_t row);
 uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row);
 
-/* Inflation cost band: traversable, but charged ASTAR_COST_HIGH_PER_CELL.
- * Outside the hard inner ring the planner prefers a wide berth rather than
- * refusing the move, which is what keeps a 700 mm corridor passable. */
-uint8_t astar_grid_high_cost(const astar_grid_t *g, uint16_t col, uint16_t row);
+/* Additional cost per planning step near a wall. Zero outside the band. */
+uint8_t astar_grid_wall_cost(const astar_grid_t *g, uint16_t col, uint16_t row);
+uint8_t astar_grid_step_cost(const astar_grid_t *g, uint16_t col, uint16_t row);
 
 /* Build the planning grid from the current OGM: 2x2 pooling, occupied cells
  * inflated by ASTAR_INFLATE_OGM_CELLS, cells that are not all FREE marked

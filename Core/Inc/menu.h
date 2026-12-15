@@ -76,4 +76,22 @@ uint8_t menu_take_action(menu_t *m);
 /* Name of a field, for logs and tests. */
 const char *menu_item_name(uint8_t item);
 
+typedef enum
+{
+  PANEL_START, PANEL_GOAL, PANEL_HEADING, PANEL_IMU, PANEL_GO, PANEL_RETURN,
+  PANEL_MORE, PANEL_COUNT
+} panel_item_t;
+
+typedef struct
+{
+  panel_item_t item;
+  uint8_t editing;
+  uint8_t more;
+  uint8_t option;
+} panel_t;
+
+void panel_render(const panel_t *panel, menu_t *menu, uint8_t imu, uint8_t escape,
+                  const char *notice);
+void panel_move(panel_t *panel, btn_id_t key);
+
 #endif /* MENU_H */

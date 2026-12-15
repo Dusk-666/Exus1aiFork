@@ -76,7 +76,7 @@ static void menu_step_cell(ui_config_t *c, uint8_t is_goal, int8_t step)
   idx = (uint16_t)(((uint16_t)(row - 1U) * cols) + (uint16_t)(col - 1U));
   /* Wrap, so one key held down walks the whole grid instead of sticking at the
    * edge.  The grid is at most 32x32, so the cast is safe. */
-  next = (uint16_t)((idx + total + (uint16_t)step) % total);
+  next = (uint16_t)((idx + total + step) % total);
 
   if (is_goal != 0U)
   {
@@ -306,7 +306,7 @@ void menu_render(menu_t *m)
     (void)snprintf(m->line[6], MENU_LINE_LEN + 1U, "%s", s_item_hints[m->item]);
   }
 
-  (void)snprintf(m->line[7], MENU_LINE_LEN + 1U, "SEL  -/+  OK=GO");
+  (void)snprintf(m->line[7], MENU_LINE_LEN + 1U, "K1/2 +/- K3 > K4 SAVE");
 }
 
 uint8_t menu_cursor_row(const menu_t *m)
@@ -336,4 +336,52 @@ uint8_t menu_take_action(menu_t *m)
   action = m->action;
   m->action = (uint8_t)MENU_ACTION_NONE;
   return action;
+}
+
+void panel_move(panel_t *panel, btn_id_t key)
+{
+  int step = key == BTN_PREV ? -1 : 1;
+  if (panel->more)
+  {
+    panel->option ^= 1U;
+  }
+  else
+  {
+    panel->item = (panel_item_t)(((int)panel->item + PANEL_COUNT + step) % PANEL_COUNT);
+  }
+}
+
+void panel_render(const panel_t *panel, menu_t *m, uint8_t imu, uint8_t escape,
+                  const char *notice)
+{
+  const ui_config_t *cfg = &m->cfg;
+  memset(m->line, 0, sizeof(m->line));
+  if (panel->more)
+  {
+    snprintf(m->line[0], sizeof(m->line[0]), "SETTINGS");
+    snprintf(m->line[2], sizeof(m->line[2]), "%c Escape       %s",
+             panel->option == 0U ? '>' : ' ', escape ? "ON" : "OFF");
+    snprintf(m->line[3], sizeof(m->line[3]), "%c Map setup", panel->option ? '>' : ' ');
+    snprintf(m->line[7], sizeof(m->line[7]), "K3 SELECT   K4 BACK");
+  }
+  else
+  {
+    snprintf(m->line[0], sizeof(m->line[0]), "BYPASS       K4 %s", panel->editing ? "BACK" : "STOP");
+    snprintf(m->line[1], sizeof(m->line[1]), "  Start       %u,%u", cfg->start_col, cfg->start_row);
+    snprintf(m->line[2], sizeof(m->line[2]), "  Exit        %u,%u", cfg->goal_col, cfg->goal_row);
+    snprintf(m->line[3], sizeof(m->line[3]), "  Heading     %s", s_heading_names[cfg->heading & 3U]);
+    snprintf(m->line[4], sizeof(m->line[4]), "  IMU fill    %s", imu ? "ON" : "OFF");
+    snprintf(m->line[5], sizeof(m->line[5]), "  GO          RESET");
+    snprintf(m->line[6], sizeof(m->line[6]), "  RETURN      MAP");
+    snprintf(m->line[7], sizeof(m->line[7]), "  Settings");
+    m->line[panel->item + 1U][0] = panel->editing ? '*' : '>';
+    if (panel->editing)
+    {
+      snprintf(m->line[7], sizeof(m->line[7]), "K1/2 +/- K3 OK K4 <");
+    }
+  }
+  if (notice)
+  {
+    snprintf(m->line[0], sizeof(m->line[0]), "%s", notice);
+  }
 }

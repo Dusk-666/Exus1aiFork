@@ -32,6 +32,8 @@
 #include "board_pins.h"
 
 #include "cmsis_os2.h"
+#include "FreeRTOS.h"
+#include "task.h"
 
 #include <string.h>
 
@@ -66,6 +68,41 @@ static volatile int     bus_async_result;
 static i2c_bus_stats_t  bus_stats;
 static uint8_t          bus_fail_streak;
 static uint8_t          bus_initialised;
+static volatile uint8_t bus_owner;
+static volatile uint32_t bus_acquired;
+static i2c_imu_diag_t imu_diag;
+static int imu_timeout_reset_rc;
+
+void i2c_bus_get_imu_diag(i2c_imu_diag_t *out)
+{
+  taskENTER_CRITICAL();
+  *out = imu_diag;
+  taskEXIT_CRITICAL();
+}
+
+/* Called by the IMU reader, before timeout cleanup can reset the peripheral. */
+static void record_imu_failure(char phase, uint8_t status)
+{
+  taskENTER_CRITICAL();
+  switch (phase)
+  {
+    case 'L': imu_diag.lock_fail++; break;
+    case 'B': imu_diag.budget_fail++; break;
+    case 'S': imu_diag.start_fail++; break;
+    case 'W': imu_diag.wait_fail++; break;
+    case 'I': imu_diag.irq_fail++; break;
+  }
+  imu_diag.phase = phase;
+  imu_diag.status = status;
+  imu_diag.owner = bus_owner;
+  imu_diag.hold_us = bus_owner ? (DWT->CYCCNT - bus_acquired) / (SystemCoreClock / 1000000U) : 0U;
+  imu_diag.error = hi2c1.ErrorCode;
+  imu_diag.state = (uint8_t)hi2c1.State;
+  imu_diag.busy = (hi2c1.Instance->SR2 & I2C_SR2_BUSY) != 0U;
+  imu_diag.sda = HAL_GPIO_ReadPin(BOARD_I2C_SDA_PORT, BOARD_I2C_SDA_PIN);
+  imu_diag.scl = HAL_GPIO_ReadPin(BOARD_I2C_SCL_PORT, BOARD_I2C_SCL_PIN);
+  taskEXIT_CRITICAL();
+}
 
 static const osMutexAttr_t bus_mutex_attr =
 {
@@ -88,7 +125,7 @@ static const osMutexAttr_t bus_mutex_attr =
  *   returns -1 -> refused (no mutex created, or the lock timed out)
  * The three cases are distinct on purpose: "0" must never be confused with a
  * real CYCCNT value. */
-static int bus_lock(uint32_t *stamp, uint32_t wait_ticks)
+static int bus_lock(uint32_t *stamp, uint32_t wait_ticks, uint8_t owner)
 {
   if (stamp != NULL)
   {
@@ -118,6 +155,8 @@ static int bus_lock(uint32_t *stamp, uint32_t wait_ticks)
   if (stamp != NULL)
   {
     *stamp = DWT->CYCCNT;
+    bus_acquired = *stamp;
+    bus_owner = owner;
   }
   return 1;
 }
@@ -143,6 +182,7 @@ static void bus_unlock(int mode, uint32_t stamp)
     }
   }
 
+  bus_owner = 0U;
   (void)osMutexRelease(bus_mutex);
 }
 
@@ -207,7 +247,7 @@ static int bus_xfer(xfer_kind_t kind, uint8_t addr7, uint8_t reg,
   for (attempt = 0U; attempt < I2C_BUS_ATTEMPTS; attempt++)
   {
     uint32_t stamp = 0UL;
-    int mode = bus_lock(&stamp, BOARD_I2C_LOCK_TIMEOUT_MS);
+    int mode = bus_lock(&stamp, BOARD_I2C_LOCK_TIMEOUT_MS, addr7);
 
     if (mode < 0)
     {
@@ -303,21 +343,39 @@ void i2c_bus_on_error(void)
   bus_async_complete(&hi2c1, result);
 }
 
-/* Disarm IRQs before resetting the peripheral, while the bus and buffer are
- * still owned by the caller. Physical bus recovery runs separately. */
-static void bus_async_abort(void)
+/* Caller owns the bus. Quiesce only I2C1; PID and TIM6 remain preemptible. */
+static void bus_quiesce(void)
 {
   HAL_NVIC_DisableIRQ(BOARD_I2C_EV_IRQn);
   HAL_NVIC_DisableIRQ(BOARD_I2C_ER_IRQn);
+  bus_async_pending = 0U;
   __HAL_I2C_DISABLE_IT(&hi2c1, I2C_IT_EVT | I2C_IT_BUF | I2C_IT_ERR);
-  (void)HAL_I2C_Init(&hi2c1);
-  HAL_NVIC_ClearPendingIRQ(BOARD_I2C_EV_IRQn);
-  HAL_NVIC_ClearPendingIRQ(BOARD_I2C_ER_IRQn);
-  HAL_NVIC_EnableIRQ(BOARD_I2C_ER_IRQn);
-  HAL_NVIC_EnableIRQ(BOARD_I2C_EV_IRQn);
+  __HAL_I2C_DISABLE(&hi2c1);
+  if (osKernelGetState() == osKernelRunning)
+  {
+    (void)osSemaphoreAcquire(bus_done, 0U);
+  }
 }
 
-static int bus_mem_xfer_it(uint8_t addr7, uint8_t reg, uint8_t *buf,
+static int bus_restart(void)
+{
+  /* HAL_I2C_Init performs SWRST and restores the configured clock. */
+  HAL_StatusTypeDef status = HAL_I2C_Init(&hi2c1);
+  HAL_NVIC_ClearPendingIRQ(BOARD_I2C_EV_IRQn);
+  HAL_NVIC_ClearPendingIRQ(BOARD_I2C_ER_IRQn);
+  HAL_NVIC_SetPriority(BOARD_I2C_EV_IRQn, BOARD_PRIO_I2C, 0U);
+  HAL_NVIC_SetPriority(BOARD_I2C_ER_IRQn, BOARD_PRIO_I2C, 0U);
+  HAL_NVIC_EnableIRQ(BOARD_I2C_ER_IRQn);
+  HAL_NVIC_EnableIRQ(BOARD_I2C_EV_IRQn);
+  return status == HAL_OK ? I2C_BUS_OK : I2C_BUS_ERR;
+}
+
+void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *hi2c)
+{
+  bus_async_complete(hi2c, I2C_BUS_OK);
+}
+
+static int bus_xfer_it(uint8_t addr7, uint8_t reg, uint8_t *buf,
                            uint16_t len, uint32_t tmo_ms, xfer_kind_t kind)
 {
   uint32_t budget = I2C_BUS_ASYNC_BUDGET_TICKS;
@@ -337,8 +395,25 @@ static int bus_mem_xfer_it(uint8_t addr7, uint8_t reg, uint8_t *buf,
     budget = tmo_ms;
   }
   wait = budget < I2C_BUS_ASYNC_LOCK_TICKS ? budget : I2C_BUS_ASYNC_LOCK_TICKS;
-  if (bus_lock(&stamp, wait) < 0)
+  uint8_t imu_read = kind == XFER_MEM_READ && addr7 == BOARD_IMU_I2C_ADDR_7BIT;
+  uint8_t panel = kind == XFER_RAW_WRITE;
+  if (panel)
   {
+    /* A busy bus defers the dirty region. Never queue behind an IMU read. */
+    if (osMutexAcquire(bus_mutex, 0U) != osOK) { return I2C_BUS_TIMEOUT; }
+    stamp = DWT->CYCCNT;
+    bus_acquired = stamp;
+    bus_owner = addr7;
+    if (app_oled_refresh_paused() || TIM6->CNT >= 40U ||
+        __HAL_I2C_GET_FLAG(&hi2c1, I2C_FLAG_BUSY) != RESET)
+    {
+      bus_unlock(1, stamp);
+      return I2C_BUS_TIMEOUT;
+    }
+  }
+  else if (bus_lock(&stamp, wait, addr7) < 0)
+  {
+    if (imu_read) { record_imu_failure('L', 0xffU); }
     bus_stats.err++;
     return I2C_BUS_TIMEOUT;
   }
@@ -347,7 +422,11 @@ static int bus_mem_xfer_it(uint8_t addr7, uint8_t reg, uint8_t *buf,
   {
     (void)osSemaphoreAcquire(bus_done, 0U);
     bus_async_pending = 1U;
-    if (kind == XFER_MEM_READ)
+    if (panel)
+    {
+      status = HAL_I2C_Master_Transmit_IT(&hi2c1, (uint16_t)(addr7 << 1), buf, len);
+    }
+    else if (kind == XFER_MEM_READ)
     {
       status = HAL_I2C_Mem_Read_IT(&hi2c1, (uint16_t)(addr7 << 1), reg,
                                   I2C_MEMADD_SIZE_8BIT, buf, len);
@@ -365,14 +444,33 @@ static int bus_mem_xfer_it(uint8_t addr7, uint8_t reg, uint8_t *buf,
       if (osSemaphoreAcquire(bus_done, wait) == osOK)
       {
         result = bus_async_result;
+        if (imu_read && result != I2C_BUS_OK) { record_imu_failure('I', status); }
       }
       else
       {
         bus_async_pending = 0U;
-        bus_async_abort();
+        if (imu_read) { record_imu_failure('W', status); }
+        bus_quiesce();
+        int reset_rc = bus_restart();
+        if (imu_read) { imu_timeout_reset_rc = reset_rc; }
+        if (reset_rc != I2C_BUS_OK) { result = I2C_BUS_ERR; }
       }
     }
+    else if (imu_read)
+    {
+      record_imu_failure('S', status);
+    }
     bus_async_pending = 0U;
+  }
+  else if (imu_read)
+  {
+    record_imu_failure('B', 0xffU);
+  }
+  if (imu_read && result == I2C_BUS_OK && imu_diag.phase != 0)
+  {
+    taskENTER_CRITICAL();
+    memset(&imu_diag, 0, sizeof(imu_diag));
+    taskEXIT_CRITICAL();
   }
 
   bus_unlock(1, stamp);
@@ -422,6 +520,10 @@ int i2c_bus_init(void)
 
 int i2c_bus_write(uint8_t addr7, const uint8_t *buf, uint16_t len, uint32_t tmo_ms)
 {
+  if (addr7 == BOARD_OLED_I2C_ADDR_7BIT && osKernelGetState() == osKernelRunning)
+  {
+    return bus_xfer_it(addr7, 0U, (uint8_t *)buf, len, tmo_ms, XFER_RAW_WRITE);
+  }
   return bus_xfer(XFER_RAW_WRITE, addr7, 0U, buf, NULL, len, tmo_ms);
 }
 
@@ -434,7 +536,7 @@ int i2c_bus_mem_read(uint8_t addr7, uint8_t reg, uint8_t *buf, uint16_t len, uin
 {
   if (osKernelGetState() == osKernelRunning)
   {
-    return bus_mem_xfer_it(addr7, reg, buf, len, tmo_ms, XFER_MEM_READ);
+    return bus_xfer_it(addr7, reg, buf, len, tmo_ms, XFER_MEM_READ);
   }
   return bus_xfer(XFER_MEM_READ, addr7, reg, NULL, buf, len, tmo_ms);
 }
@@ -443,101 +545,172 @@ int i2c_bus_mem_write(uint8_t addr7, uint8_t reg, const uint8_t *buf, uint16_t l
 {
   if (osKernelGetState() == osKernelRunning)
   {
-    return bus_mem_xfer_it(addr7, reg, (uint8_t *)buf, len, tmo_ms, XFER_MEM_WRITE);
+    return bus_xfer_it(addr7, reg, (uint8_t *)buf, len, tmo_ms, XFER_MEM_WRITE);
   }
   return bus_xfer(XFER_MEM_WRITE, addr7, reg, buf, NULL, len, tmo_ms);
 }
 
-/* Clock-pulse unlock: a slave that was interrupted mid-byte can hold SDA low
- * forever, which no I2C transfer can clear.  Nine SCL pulses followed by a STOP
- * lets it finish its byte; then the peripheral is reset so the HAL state machine
- * starts clean. */
-int i2c_bus_recover(void)
+/* A cycle deadline bounds each open-drain edge, including clock stretching.
+ * The iteration cap also terminates if the cycle counter is disabled. */
+static uint8_t bus_edge_delay(uint8_t check_scl)
 {
-  GPIO_InitTypeDef g = {0};
-  uint32_t stamp = 0UL;
-  uint32_t t0;
-  uint8_t i;
-  int mode;
-
-  if (bus_initialised == 0U)
+  uint32_t start = DWT->CYCCNT;
+  uint32_t half = SystemCoreClock / 100000U;
+  for (uint32_t i = 0U; i < 5U * half; ++i)
   {
-    return I2C_BUS_ERR;
+    uint32_t elapsed = DWT->CYCCNT - start;
+    if (elapsed >= half && (!check_scl ||
+        HAL_GPIO_ReadPin(BOARD_I2C_SCL_PORT, BOARD_I2C_SCL_PIN) == GPIO_PIN_SET))
+    {
+      return 1U;
+    }
+    if (elapsed >= 5U * half) { break; }
   }
+  return 0U;
+}
 
-  mode = bus_lock(&stamp, BOARD_I2C_LOCK_TIMEOUT_MS);
-  if (mode < 0)
+static uint8_t bus_clear_lines(void)
+{
+  if (!bus_edge_delay(1U)) { return 0U; }
+  for (unsigned i = 0U; i < 9U; ++i)
   {
-    return I2C_BUS_TIMEOUT;
-  }
-
-  /* Take the pins away from I2C1.  HAL_I2C_DeInit() also runs MspDeInit, which
-   * disables the peripheral clock and the I2C1 IRQs. */
-  (void)HAL_I2C_DeInit(&hi2c1);
-
-  __HAL_RCC_GPIOB_CLK_ENABLE();
-  HAL_GPIO_WritePin(BOARD_I2C_SCL_PORT, BOARD_I2C_SCL_PIN, GPIO_PIN_SET);
-  HAL_GPIO_WritePin(BOARD_I2C_SDA_PORT, BOARD_I2C_SDA_PIN, GPIO_PIN_SET);
-
-  g.Pin   = BOARD_I2C_SCL_PIN | BOARD_I2C_SDA_PIN;
-  g.Mode  = GPIO_MODE_OUTPUT_OD;
-  g.Pull  = GPIO_PULLUP;
-  g.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &g);
-
-  /* ~10 us half-period: far below 100 kHz, slow enough for any slave. */
-  t0 = DWT->CYCCNT;
-  while ((uint32_t)(DWT->CYCCNT - t0) < (SystemCoreClock / 100000UL))
-  {
-  }
-
-  for (i = 0U; i < 9U; i++)
-  {
+    if (HAL_GPIO_ReadPin(BOARD_I2C_SDA_PORT, BOARD_I2C_SDA_PIN) == GPIO_PIN_SET) { break; }
     HAL_GPIO_WritePin(BOARD_I2C_SCL_PORT, BOARD_I2C_SCL_PIN, GPIO_PIN_RESET);
-    t0 = DWT->CYCCNT;
-    while ((uint32_t)(DWT->CYCCNT - t0) < (SystemCoreClock / 100000UL))
-    {
-    }
+    if (!bus_edge_delay(0U)) { return 0U; }
     HAL_GPIO_WritePin(BOARD_I2C_SCL_PORT, BOARD_I2C_SCL_PIN, GPIO_PIN_SET);
-    t0 = DWT->CYCCNT;
-    while ((uint32_t)(DWT->CYCCNT - t0) < (SystemCoreClock / 100000UL))
-    {
-    }
+    if (!bus_edge_delay(1U)) { return 0U; }
   }
-
-  /* Manual STOP: SDA low while SCL high, then SDA high. */
+  /* STOP: release SDA with SCL observed high. */
   HAL_GPIO_WritePin(BOARD_I2C_SDA_PORT, BOARD_I2C_SDA_PIN, GPIO_PIN_RESET);
-  t0 = DWT->CYCCNT;
-  while ((uint32_t)(DWT->CYCCNT - t0) < (SystemCoreClock / 100000UL))
-  {
-  }
+  if (!bus_edge_delay(1U)) { return 0U; }
   HAL_GPIO_WritePin(BOARD_I2C_SDA_PORT, BOARD_I2C_SDA_PIN, GPIO_PIN_SET);
-  t0 = DWT->CYCCNT;
-  while ((uint32_t)(DWT->CYCCNT - t0) < (SystemCoreClock / 100000UL))
-  {
-  }
+  return bus_edge_delay(1U) &&
+         HAL_GPIO_ReadPin(BOARD_I2C_SDA_PORT, BOARD_I2C_SDA_PIN) == GPIO_PIN_SET;
+}
 
+/* Always put PB8/PB9 back into AF4, even if a slave holds a line low.
+ * Keep the MSP and NVIC priorities intact throughout the pin handoff. */
+static int bus_clear_locked(void)
+{
+  GPIO_InitTypeDef pins = {0};
+  bus_quiesce();
+  pins.Pin = BOARD_I2C_SCL_PIN | BOARD_I2C_SDA_PIN;
+  pins.Mode = GPIO_MODE_OUTPUT_OD;
+  pins.Pull = GPIO_PULLUP;
+  pins.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_WritePin(GPIOB, pins.Pin, GPIO_PIN_SET);
+  HAL_GPIO_Init(GPIOB, &pins);
+  uint8_t released = bus_clear_lines();
+  HAL_GPIO_WritePin(GPIOB, pins.Pin, GPIO_PIN_SET);
+  pins.Mode = GPIO_MODE_AF_OD;
+  pins.Pull = GPIO_NOPULL;
+  pins.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  pins.Alternate = BOARD_I2C_AF;
+  HAL_GPIO_Init(GPIOB, &pins);
   __HAL_RCC_I2C1_FORCE_RESET();
   __HAL_RCC_I2C1_RELEASE_RESET();
+  int rc = bus_restart();
+  if (rc != I2C_BUS_OK) { return rc; }
+  if (!released) { return I2C_BUS_TIMEOUT; }
+  bus_stats.recoveries++;
+  return I2C_BUS_OK;
+}
 
-  /* Re-initialise at the speed this project actually runs at.  (The original
-   * code left 50 kHz behind after the first recovery, halving the bus for the
-   * rest of the run.)  HAL_I2C_Init() also re-runs MspInit, which puts the pins
-   * back to AF4 and re-asserts NVIC priorities of 1 - so the documented
-   * interface priority is restored right after. */
-  hi2c1.Init.ClockSpeed = BOARD_I2C_SPEED_HZ;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+static int bus_recover(uint32_t wait_ticks, uint8_t clear_lines)
+{
+  uint32_t stamp;
+  if (!bus_initialised) { return I2C_BUS_ERR; }
+  int mode = bus_lock(&stamp, wait_ticks, 0xffU);
+  if (mode < 0) { return I2C_BUS_TIMEOUT; }
+  int rc;
+  if (clear_lines)
   {
-    bus_unlock(mode, stamp);
-    return I2C_BUS_ERR;
+    rc = bus_clear_locked();
+  }
+  else
+  {
+    bus_quiesce();
+    rc = bus_restart();
+  }
+  bus_unlock(mode, stamp);
+  return rc;
+}
+
+int i2c_bus_recover(void)
+{
+  return bus_recover(BOARD_I2C_LOCK_TIMEOUT_MS, 1U);
+}
+
+/* IMU task owns the episode. One reset and at most one bus clear per
+ * outage. The next scheduled TIM6 read verifies each attempt. */
+static i2c_repair_report_t repair;
+static i2c_repair_report_t completed;
+static uint32_t repair_start_ms;
+static uint32_t last_repair_ms;
+static uint8_t consecutive_busy;
+#define IMU_REPAIR_COOLDOWN_MS 100U
+
+static void finish_repair(uint8_t sampled, uint32_t now)
+{
+  repair.sampled = sampled;
+  repair.elapsed_ms = now - repair_start_ms;
+  taskENTER_CRITICAL();
+  completed = repair;
+  taskEXIT_CRITICAL();
+  repair.attempts = 0U;
+  last_repair_ms = now;
+}
+
+uint8_t i2c_bus_take_repair(i2c_repair_report_t *out)
+{
+  taskENTER_CRITICAL();
+  uint8_t available = completed.attempts != 0U;
+  if (available)
+  {
+    *out = completed;
+    completed.attempts = 0U;
+  }
+  taskEXIT_CRITICAL();
+  return available;
+}
+
+void i2c_bus_imu_sample_result(int result, uint8_t running)
+{
+  if (!running || result == 0)
+  {
+    consecutive_busy = 0U;
+    if (repair.attempts) { finish_repair(running && result == 0, HAL_GetTick()); }
+    return;
   }
 
-  HAL_NVIC_SetPriority(BOARD_I2C_EV_IRQn, BOARD_PRIO_I2C, 0U);
-  HAL_NVIC_SetPriority(BOARD_I2C_ER_IRQn, BOARD_PRIO_I2C, 0U);
+  if (result != -2) { return; }  /* imu_sample_once: no transaction if absent */
+  /* A missed mutex deadline is not a failed hardware transaction. */
+  uint8_t busy = imu_diag.phase == 'S' && imu_diag.status == HAL_BUSY;
+  uint8_t berr = imu_diag.phase == 'I' && (imu_diag.error & HAL_I2C_ERROR_BERR);
+  uint8_t timeout = imu_diag.phase == 'W';
+  uint8_t repeated_busy = busy && consecutive_busy;
+  consecutive_busy = busy;
+  if (!busy && !berr && !timeout) { return; }
 
-  bus_stats.recoveries++;
-  bus_unlock(mode, stamp);
-  return I2C_BUS_OK;
+  uint32_t now = HAL_GetTick();
+  if (repair.attempts == 0U)
+  {
+    if (!berr && !timeout && !repeated_busy) { return; }
+    if (repair.sequence && now - last_repair_ms < IMU_REPAIR_COOLDOWN_MS) { return; }
+    repair.sequence++;
+    repair_start_ms = now;
+    repair.reason = berr ? "BERR" : (timeout ? "WAIT" : "BUSY");
+    repair.attempts = 1U;
+    repair.clear_rc = 0;  /* Only meaningful when attempts == 2. */
+    /* The completion-timeout path has already reset the peripheral. */
+    repair.reset_rc = timeout ? imu_timeout_reset_rc
+                              : bus_recover(0U, 0U);
+  }
+  else if (repair.attempts == 1U)
+  {
+    repair.attempts = 2U;
+    repair.clear_rc = bus_recover(0U, 1U);
+  }
 }
 
 void i2c_bus_get_stats(i2c_bus_stats_t *out)

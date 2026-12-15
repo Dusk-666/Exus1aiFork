@@ -127,7 +127,7 @@ static void test_menu_basics(void)
   printf("menu row0: [%s]\n", m.line[0]);
   check(strstr(m.line[0], "CFG MAZE5 5x5") != NULL, "title shows preset and grid");
   check(strstr(m.line[1], ">PRESET") != NULL, "row 1 is the selected PRESET field");
-  check(strcmp(m.line[7], "SEL  -/+  OK=GO") == 0, "legend row is fixed");
+  check(strcmp(m.line[7], "K1/2 +/- K3 > K4 SAVE") == 0, "legend row is fixed");
   check(menu_cursor_row(&m) == 1U, "cursor is on row 1");
 
   /* PRESET restores MAZE5 and drags the whole form with it. */
@@ -233,8 +233,37 @@ static void test_menu_actions(void)
   check(menu_take_action(&m) == (uint8_t)MENU_ACTION_NONE, "long SEL is ignored");
 }
 
+static void test_panel(void)
+{
+  menu_t menu;
+  panel_t panel = {0};
+  menu_init(&menu, NULL);
+  panel_render(&panel, &menu, 0U, 0U, NULL);
+  check(strstr(menu.line[0], "BYPASS") && strstr(menu.line[0], "STOP"), "panel mode and stop");
+  check(menu.line[1][0] == '>' && strstr(menu.line[4], "OFF"), "start selected, fill off");
+  panel_move(&panel, BTN_PREV);
+  check(panel.item == PANEL_MORE, "previous wraps to settings");
+  panel_move(&panel, BTN_NEXT);
+  panel_move(&panel, BTN_NEXT);
+  panel.editing = 1U;
+  panel_render(&panel, &menu, 1U, 0U, NULL);
+  check(menu.line[2][0] == '*' && strstr(menu.line[4], "ON"), "exit editing and fill state");
+  menu.cfg.start_col = 1U;
+  menu.cfg.start_row = 1U;
+  menu.item = MENU_ITEM_START;
+  press(&menu, BTN_PREV);
+  check(menu.cfg.start_col == menu.cfg.cols && menu.cfg.start_row == menu.cfg.rows,
+        "previous wraps from first to last cell");
+  panel.editing = 0U;
+  panel.more = 1U;
+  panel_move(&panel, BTN_NEXT);
+  panel_render(&panel, &menu, 0U, 1U, NULL);
+  check(menu.line[3][0] == '>' && strstr(menu.line[2], "ON"), "map setup and escape");
+}
+
 int main(void)
 {
+  test_panel();
   test_presets();
   test_validation();
   test_commit();

@@ -94,7 +94,8 @@ static float psm_dist_poly(const astar_point_t *sub, uint16_t n, float x, float 
 }
 
 /* A round body, tested at its centre against occupied OGM cell rectangles. */
-uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
+uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy,
+                  float clearance_mm)
 {
   if (g->from_ogm == 0U)
   {
@@ -105,7 +106,7 @@ uint8_t psm_clear(const astar_grid_t *g, float x, float y, float ux, float uy)
   }
 
   const ogm_window_t *win = ogm_get_window();
-  const float clearance = PSM_WALL_MM;
+  const float clearance = clearance_mm;
   x += PSM_BODY_FORWARD_MM * ux - (float)win->min_x_mm;
   y += PSM_BODY_FORWARD_MM * uy - (float)win->min_y_mm;
   int32_t c0 = (int32_t)floorf((x - clearance) / OGM_RES_MM);
@@ -151,7 +152,7 @@ static uint8_t psm_sample_ok(const psm_ctx_t *c, float x, float y, float ux, flo
   {
     return 0U;
   }
-  if (psm_clear(c->g, x, y, ux, uy) == 0U)
+  if (psm_clear(c->g, x, y, ux, uy, PSM_WALL_MM) == 0U)
   {
     return 0U;
   }
@@ -168,6 +169,35 @@ static uint8_t psm_sample_ok(const psm_ctx_t *c, float x, float y, float ux, flo
     return (psm_dist_poly(c->sub, c->sub_n, x, y) <= PSM_UNKNOWN_SLACK_MM) ? 1U : 0U;
   }
   return 1U;
+}
+
+static float psm_wall_at(const astar_grid_t *g, float x, float y)
+{
+  int32_t col;
+  int32_t row;
+  return psm_cell_of(g, x, y, &col, &row)
+         ? astar_grid_wall_cost(g, (uint16_t)col, (uint16_t)row) : 0.0f;
+}
+
+/* Compare length plus a reduced share of the planner's wall penalty.
+ * Arcs get more room to round a bend than straight cuts across it. */
+#define PSM_SHORTCUT_WEIGHT 0.25f
+#define PSM_ARC_WEIGHT      0.125f
+
+static float psm_segment_score(const astar_grid_t *g, float x, float y, float ex, float ey,
+                               float weight)
+{
+  float dx = ex - x;
+  float dy = ey - y;
+  float length = sqrtf(dx * dx + dy * dy);
+  uint32_t steps = (uint32_t)ceilf(length / PSM_SAMPLE_MM);
+  float cost = 0.0f;
+  for (uint32_t i = 0U; i < steps; i++)
+  {
+    float t = ((float)i + 0.5f) / (float)steps;
+    cost += psm_wall_at(g, x + dx * t, y + dy * t);
+  }
+  return steps != 0U ? length * (1.0f + weight * cost / (float)steps) : 0.0f;
 }
 
 static uint8_t psm_segment_ok(const psm_ctx_t *c, float x0, float y0, float x1, float y1)
@@ -234,17 +264,26 @@ uint16_t psm_simplify(const astar_grid_t *g, const astar_point_t *in, uint16_t n
     {
       j = (uint16_t)(n - 1U);
     }
-    /* Furthest vertex visible from in[i]; in[i+1] always is (it is A*'s own
-     * segment). */
+    /* Compare each shortcut with the length and wall cost of its own subpath. */
+    float original_cost = 0.0f;
+    for (uint16_t k = i; k < j; k++)
+    {
+      original_cost += psm_segment_score(g, in[k].x_mm, in[k].y_mm,
+                                       in[k + 1U].x_mm, in[k + 1U].y_mm, PSM_SHORTCUT_WEIGHT);
+    }
     for (; j > (uint16_t)(i + 1U); j--)
     {
       c.sub = &in[i];
       c.sub_n = (uint16_t)(j - i + 1U);
-      if (psm_segment_ok(&c, (float)in[i].x_mm, (float)in[i].y_mm,
-                         (float)in[j].x_mm, (float)in[j].y_mm) != 0U)
+      float cost = psm_segment_score(g, in[i].x_mm, in[i].y_mm,
+                                     in[j].x_mm, in[j].y_mm, PSM_SHORTCUT_WEIGHT);
+      if (cost <= original_cost &&
+          psm_segment_ok(&c, in[i].x_mm, in[i].y_mm, in[j].x_mm, in[j].y_mm))
       {
         break;
       }
+      original_cost -= psm_segment_score(g, in[j - 1U].x_mm, in[j - 1U].y_mm,
+                                         in[j].x_mm, in[j].y_mm, PSM_SHORTCUT_WEIGHT);
     }
     if (m >= cap)
     {
@@ -377,15 +416,20 @@ static void psm_arc_make(psm_arc_t *a, float vx, float vy, float ux, float uy,
   a->k = (k < 3U) ? 3U : k;
 }
 
-static uint8_t psm_arc_ok(const psm_ctx_t *c, const psm_arc_t *a)
+static uint8_t psm_arc_ok(const psm_ctx_t *c, const psm_arc_t *a, float vx, float vy)
 {
   uint16_t i;
+  float cost = 0.0f;
+  float x = a->tx1;
+  float y = a->ty1;
 
   for (i = 0U; i <= a->k; i++)
   {
-    float x;
-    float y;
-
+    if (i != 0U)
+    {
+      float mid = a->phi0 + a->sweep * ((float)i - 0.5f) / a->k;
+      cost += psm_wall_at(c->g, a->cx + a->r * cosf(mid), a->cy + a->r * sinf(mid));
+    }
     psm_arc_point(a, i, &x, &y);
     float angle = a->phi0 + a->sweep * (float)i / (float)a->k;
     float sign = (a->sweep > 0.0f) ? 1.0f : -1.0f;
@@ -394,7 +438,10 @@ static uint8_t psm_arc_ok(const psm_ctx_t *c, const psm_arc_t *a)
       return 0U;
     }
   }
-  return 1U;
+  float original = psm_segment_score(c->g, a->tx1, a->ty1, vx, vy, PSM_ARC_WEIGHT) +
+                   psm_segment_score(c->g, vx, vy, x, y, PSM_ARC_WEIGHT);
+  float length = a->r * fabsf(a->sweep);
+  return length * (1.0f + PSM_ARC_WEIGHT * cost / a->k) <= original;
 }
 
 static int psm_build_path(const astar_grid_t *g, const astar_point_t *poly, uint16_t n,
@@ -519,7 +566,7 @@ static int psm_build_path(const astar_grid_t *g, const astar_point_t *poly, uint
         psm_arc_t a;
 
         psm_arc_make(&a, vx, vy, ux, uy, wx, wy, theta, r);
-        if (psm_arc_ok(&c, &a) != 0U)
+        if (psm_arc_ok(&c, &a, vx, vy) != 0U)
         {
           uint16_t i;
 
@@ -678,7 +725,7 @@ uint32_t psm_cost(const astar_grid_t *g, const psm_point_t *p, uint16_t n,
       float w = (float)ASTAR_COST_FREE;
 
       if (g->from_ogm != 0U && len > 0.0f &&
-          psm_clear(g, x, y, dx / len, dy / len) == 0U)
+          psm_clear(g, x, y, dx / len, dy / len, PSM_WALL_MM) == 0U)
       {
         return PSM_COST_BLOCKED;
       }
@@ -692,15 +739,28 @@ uint32_t psm_cost(const astar_grid_t *g, const psm_point_t *p, uint16_t n,
         {
           return PSM_COST_BLOCKED;
         }
-        if (astar_grid_unknown(g, (uint16_t)col, (uint16_t)row) != 0U)
-        {
-          w = (float)ASTAR_COST_UNKNOWN;
-        }
+        w = astar_grid_step_cost(g, (uint16_t)col, (uint16_t)row);
       }
       acc += 0.5f * len * w;
     }
   }
   return (uint32_t)lroundf(acc);
+}
+
+/* Ten degrees between adjacent segments distinguishes a bend from rounding. */
+static uint8_t psm_turn_at(const psm_point_t *p, uint16_t n, uint16_t idx)
+{
+  if (idx == 0U || idx + 1U >= n)
+  {
+    return 0U;
+  }
+  float ax = p[idx].x_mm - p[idx - 1U].x_mm;
+  float ay = p[idx].y_mm - p[idx - 1U].y_mm;
+  float bx = p[idx + 1U].x_mm - p[idx].x_mm;
+  float by = p[idx + 1U].y_mm - p[idx].y_mm;
+  float dot = ax * bx + ay * by;
+  const float cos10_squared = 0.9698463f;
+  return dot < 0.0f || dot * dot < cos10_squared * (ax * ax + ay * ay) * (bx * bx + by * by);
 }
 
 uint16_t psm_horizon(const psm_point_t *p, uint16_t n, uint16_t from,
@@ -713,6 +773,7 @@ uint16_t psm_horizon(const psm_point_t *p, uint16_t n, uint16_t from,
   float    to_end = 0.0f;
   float    v_top;
   float    extra;
+  float    next_cap = 0.0f;
   uint8_t  goal_end;
 
   if ((p == NULL) || (out == NULL) || (n == 0U) || (cap == 0U))
@@ -755,18 +816,25 @@ uint16_t psm_horizon(const psm_point_t *p, uint16_t n, uint16_t from,
     uint16_t idx = (uint16_t)(start + j - 1U);
     float v;
 
+    float step = 0.0f;
     if (j < count)
     {
       float dx = (float)(p[idx + 1U].x_mm - p[idx].x_mm);
       float dy = (float)(p[idx + 1U].y_mm - p[idx].y_mm);
-
-      to_end += sqrtf((dx * dx) + (dy * dy));
+      step = sqrtf(dx * dx + dy * dy);
+      to_end += step;
     }
-    v = sqrtf(2.0f * PATH_DECEL_MM_S2 * (to_end + extra));
-    if (v > v_top)
+    v = fminf(v_top, sqrtf(2.0f * PATH_DECEL_MM_S2 * (to_end + extra)));
+    if (psm_turn_at(p, n, idx) ||
+        (idx + 1U < n && psm_turn_at(p, n, (uint16_t)(idx + 1U))))
     {
-      v = v_top;
+      v = fminf(v, 0.5f * path_get_v_max());
     }
+    if (j < count)
+    {
+      v = fminf(v, sqrtf(next_cap * next_cap + 2.0f * PATH_DECEL_MM_S2 * step));
+    }
+    next_cap = v;
 
     out[j - 1U].x_mm = p[idx].x_mm;
     out[j - 1U].y_mm = p[idx].y_mm;

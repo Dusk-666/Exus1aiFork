@@ -682,17 +682,71 @@ static void test_ogm_clearance(void)
   check(ogm_begin(&config) == 0, "precise clearance: configure OGM");
   ogm_update(&pose, ranges, age, valid, 0U);
   check(astar_grid_from_ogm(&grid) == 0, "precise clearance: build planning grid");
-  check(psm_clear(&grid, 334.0f, 25.0f, 1.0f, 0.0f) != 0U,
+  check(psm_clear(&grid, 334.0f, 25.0f, 1.0f, 0.0f, PSM_WALL_MM) != 0U,
         "121 mm from the body centre to the wall is clear");
-  check(psm_clear(&grid, 336.0f, 25.0f, 1.0f, 0.0f) == 0U,
+  check(psm_clear(&grid, 336.0f, 25.0f, 1.0f, 0.0f, PSM_WALL_MM) == 0U,
         "119 mm from the body centre to the wall is blocked");
-  check(psm_clear(&grid, 336.0f, 25.0f, -1.0f, 0.0f) != 0U,
+  check(psm_clear(&grid, 336.0f, 25.0f, -1.0f, 0.0f, PSM_WALL_MM) != 0U,
         "the forward offset follows the segment heading");
+  check(psm_clear(&grid, 406.0f, 25.0f, 1.0f, 0.0f, PSM_START_WALL_MM) == 0U,
+        "49 mm from the body centre is below the start threshold");
+  check(psm_clear(&grid, 405.0f, 25.0f, 1.0f, 0.0f, PSM_START_WALL_MM) != 0U,
+        "50 mm from the body centre meets the start threshold");
+}
+
+static void test_wall_cost_and_bend_speed(void)
+{
+  astar_grid_t grid;
+  const astar_point_t bend[] = {{150, 150}, {150, 550}, {550, 550}};
+  astar_point_t simplified[3];
+  psm_point_t smoothed[32];
+  psm_stats_t stats;
+
+  grid_free(&grid, 0, 0, 8, 8);
+  check(psm_simplify(&grid, bend, 3, simplified, 3) == 2U,
+        "a clear corner can be cut");
+  grid.wall_cost[3U * grid.cols + 3U] = 3U;
+  check(psm_simplify(&grid, bend, 3, simplified, 3) == 2U,
+        "a short crossing of the outer band permits a useful shortcut");
+  grid.wall_cost[3U * grid.cols + 3U] = 0U;
+  grid.wall_cost[4U * grid.cols + 2U] = 3U;
+  check(psm_build_without_shortcuts(&grid, bend, 3, smoothed, 32, &stats) > 0 &&
+        stats.arcs == 1U && stats.arcs_shrunk == 0U,
+        "a light outer-band crossing preserves the full-radius arc");
+  for (uint16_t row = 2U; row <= 4U; row++)
+  {
+    for (uint16_t col = 2U; col <= 4U; col++)
+    {
+      grid.wall_cost[row * grid.cols + col] = 24U;
+    }
+  }
+  check(psm_simplify(&grid, bend, 3, simplified, 3) == 3U,
+        "keep the bend when the shortcut increases wall cost");
+  check(psm_build_without_shortcuts(&grid, bend, 3, smoothed, 32, &stats) > 0 &&
+        (stats.arcs == 0U || stats.arcs_shrunk == 1U),
+        "skip or shrink a rounded arc that increases wall cost");
+
+  const psm_point_t waypoints[] = {
+    {0, 0}, {60, 0}, {120, 0}, {180, 0}, {240, 0}, {300, 0}, {360, 0},
+    {360, 60}, {360, 120}, {360, 180}, {360, 240}, {360, 300}, {360, 360},
+  };
+  path_point_t horizon[16];
+  uint16_t n = psm_horizon(waypoints, 13U, 0U, 1U, 0.7f, horizon, 16U);
+  check(n == 12U, "bend speed profile spans the corner");
+  check(fabsf(path_vcap_decode(horizon[5].v_cap) - 0.5f * path_get_v_max()) <= 1.0f,
+        "the bend cap and replan governor do not compound");
+  check(path_vcap_decode(horizon[1].v_cap) >= 0.7f * path_get_v_max() - 2.0f &&
+        path_vcap_decode(horizon[8].v_cap) >= 0.7f * path_get_v_max() - 2.0f,
+        "straight sections before and after the bend use normal cruise scaling");
+  psm_horizon(waypoints, 13U, 0U, 1U, 1.0f, horizon, 16U);
+  check(fabsf(path_vcap_decode(horizon[5].v_cap) - 0.5f * path_get_v_max()) <= 1.0f,
+        "a bend caps full cruise at 50 percent");
 }
 
 int main(void)
 {
   test_ogm_clearance();
+  test_wall_cost_and_bend_speed();
   test_simplify();
   test_build_L();
   test_build_tight();

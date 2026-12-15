@@ -417,6 +417,39 @@ static int reference_cost(const astar_grid_t *g, uint16_t sc, uint16_t sr,
   return 0x3FFFFFFF;
 }
 
+static void test_wall_cost_bands(void)
+{
+  static ogm_image_t image;
+  image.cfg.window = (ogm_window_t){0, 0, 32, 32};
+  image.version = 1U;
+  for (uint16_t row = 0U; row < 32U; row++)
+  {
+    for (uint16_t col = 0U; col < 32U; col++)
+    {
+      image.cells[row][col] = col == 10U || col == 18U ? 40 : -40;
+    }
+  }
+  ogm_init();
+  check(ogm_restore(&image, &image.cfg) != 0U, "wall bands: restore corridor");
+  check(astar_grid_from_ogm(&grid) == 0, "wall bands: build grid");
+  check(astar_grid_blocked(&grid, 5U, 7U) != 0U, "wall bands: hard inner region");
+  check(astar_grid_wall_cost(&grid, 2U, 7U) == 0U &&
+        astar_grid_wall_cost(&grid, 3U, 7U) == 12U,
+        "wall bands: 250 mm is outside and 150 mm costs 12");
+  check(astar_grid_wall_cost(&grid, 6U, 7U) == 24U &&
+        astar_grid_wall_cost(&grid, 7U, 7U) == 12U &&
+        astar_grid_wall_cost(&grid, 11U, 7U) == 0U &&
+        astar_grid_wall_cost(&grid, 0U, 7U) == 0U,
+        "wall bands: near-wall, centre and outside costs");
+  astar_stats_t stats;
+  uint16_t points = 0U;
+  astar_point_t path[32];
+  check(astar_plan(&grid, 650, 250, 650, 1250, path, 32U, &points, &stats) == ASTAR_OK &&
+        points >= 3U && path[1].x_mm == 750,
+        "wall bands: plan moves toward the centre of a narrow corridor");
+  ogm_init();
+}
+
 static void test_random_against_dijkstra(void)
 {
   int trial;
@@ -630,7 +663,7 @@ static void test_relax_start(void)
    * cost band, so it must be traversable but expensive - blocking it was what
    * made a 700 mm corridor look like a no-route. */
   check(astar_grid_blocked(&grid, 11U, 5U) == 0U, "outer inflation costs, it does not block");
-  check(astar_grid_high_cost(&grid, 11U, 5U) != 0U, "the start sits in the inflation cost band");
+  check(astar_grid_wall_cost(&grid, 11U, 5U) != 0U, "the start sits in the inflation cost band");
   check(astar_grid_relax_start(&grid, 1150, 550) != 0U, "a costed start passes the recovery check");
   check(astar_grid_blocked(&grid, 11U, 5U) == 0U, "a costed start needs no relaxation");
   check(astar_grid_blocked(&grid, 12U, 5U) != 0U, "clearance next to the wall is retained");
@@ -787,6 +820,7 @@ int main(void)
   test_arguments();
   test_truncation();
   test_unknown_cost();
+  test_wall_cost_bands();
   test_random_against_dijkstra();
   test_from_ogm();
   test_relax_start();

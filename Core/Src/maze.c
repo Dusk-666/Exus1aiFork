@@ -701,7 +701,7 @@ maze_cont_result_t maze_plan_continuous(const pose_t *pose, path_point_t *pts,
   py = pose->y_mm;
   (void)astar_grid_relax_start(&s_cgrid, (int32_t)lroundf(px), (int32_t)lroundf(py));
   if (psm_clear(&s_cgrid, px, py, cosf(pose->heading_deg * (float)MAZE_RAD_PER_DEG),
-                sinf(pose->heading_deg * (float)MAZE_RAD_PER_DEG)) == 0U)
+                sinf(pose->heading_deg * (float)MAZE_RAD_PER_DEG), PSM_START_WALL_MM) == 0U)
   {
     s_cvalid = 0U;
     inf.astar = ASTAR_ERR_BLOCKED;

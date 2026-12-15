@@ -97,42 +97,22 @@ int astar_grid_set(astar_grid_t *g, uint16_t col, uint16_t row,
   }
   idx = astar_index(g, col, row);
   mask = (uint8_t)(1U << (idx & 7U));
+  g->wall_cost[idx] = 0U;
   if (blocked != 0U)
   {
     g->blocked[idx >> 3] |= mask;
-    g->high_cost[idx >> 3] &= (uint8_t)~mask;  /* blocked overrides high_cost */
-    if (unknown == 2U)
-    {
-      g->unknown[idx >> 3] &= (uint8_t)~mask;
-    }
-    else if (unknown != 0U)
-    {
-      g->unknown[idx >> 3] |= mask;
-    }
-    else
-    {
-      g->unknown[idx >> 3] &= (uint8_t)~mask;
-    }
   }
   else
   {
     g->blocked[idx >> 3] &= (uint8_t)~mask;
-    /* unknown == 2 means high_cost (inflation zone) */
-    if (unknown == 2U)
-    {
-      g->high_cost[idx >> 3] |= mask;
-      g->unknown[idx >> 3] &= (uint8_t)~mask;
-    }
-    else if (unknown != 0U)
-    {
-      g->high_cost[idx >> 3] &= (uint8_t)~mask;
-      g->unknown[idx >> 3] |= mask;
-    }
-    else
-    {
-      g->high_cost[idx >> 3] &= (uint8_t)~mask;
-      g->unknown[idx >> 3] &= (uint8_t)~mask;
-    }
+  }
+  if (unknown != 0U)
+  {
+    g->unknown[idx >> 3] |= mask;
+  }
+  else
+  {
+    g->unknown[idx >> 3] &= (uint8_t)~mask;
   }
   return 0;
 }
@@ -161,7 +141,7 @@ uint8_t astar_grid_unknown(const astar_grid_t *g, uint16_t col, uint16_t row)
   return ((g->unknown[idx >> 3] & (uint8_t)(1U << (idx & 7U))) != 0U) ? 1U : 0U;
 }
 
-uint8_t astar_grid_high_cost(const astar_grid_t *g, uint16_t col, uint16_t row)
+uint8_t astar_grid_wall_cost(const astar_grid_t *g, uint16_t col, uint16_t row)
 {
   uint16_t idx;
 
@@ -170,209 +150,118 @@ uint8_t astar_grid_high_cost(const astar_grid_t *g, uint16_t col, uint16_t row)
     return 0U;
   }
   idx = astar_index(g, col, row);
-  return ((g->high_cost[idx >> 3] & (uint8_t)(1U << (idx & 7U))) != 0U) ? 1U : 0U;
+  return g->wall_cost[idx];
 }
 
-/* Bit sets over the OGM, one row of OGM_MAX_COLS bits each (3 words).
- *   s_dil_h      occupied cell within +-ASTAR_INFLATE_OGM_CELLS in the same row
- *   s_dil_inner  occupied cell within +-ASTAR_INFLATE_INNER_CELLS (hard blocking)
- *   s_free       the cell itself is OGM_FREE
- * Static (3 x 960 B), PathGen task only, like the rest of this file. */
-#define ASTAR_OGM_WORDS  ((OGM_MAX_COLS + 31U) / 32U)
+uint8_t astar_grid_step_cost(const astar_grid_t *g, uint16_t col, uint16_t row)
+{
+  uint8_t base = astar_grid_unknown(g, col, row) ? ASTAR_COST_UNKNOWN : ASTAR_COST_FREE;
+  return (uint8_t)(base + astar_grid_wall_cost(g, col, row));
+}
+
+/* One horizontal dilation plane reused for all radii. PathGen owns it. */
+#define ASTAR_OGM_WORDS ((OGM_MAX_COLS + 31U) / 32U)
 static uint32_t s_dil_h[OGM_MAX_ROWS][ASTAR_OGM_WORDS];
-static uint32_t s_dil_inner[OGM_MAX_ROWS][ASTAR_OGM_WORDS];
-static uint32_t s_free[OGM_MAX_ROWS][ASTAR_OGM_WORDS];
 
-static uint8_t astar_bit(const uint32_t *row, int32_t c)
+static uint8_t astar_bit(const uint32_t *row, int32_t col)
 {
-  return ((row[(uint32_t)c >> 5] >> ((uint32_t)c & 31U)) & 1UL) != 0UL ? 1U : 0U;
+  return (row[(uint32_t)col >> 5] >> ((uint32_t)col & 31U)) & 1U;
 }
 
-/* SAME RESULT AS THE ORIGINAL 8x8 SCAN, ~15x LESS WORK (2026-12-06).
- * A planning cell (c, r) covers OGM cells oc0..oc0+1 x or0..or0+1 and is
- * blocked when an occupied OGM cell lies in [oc0-3, oc0+4] x [or0-3, or0+4].
- * That window is separable: dilate every OGM row horizontally by +-3 once
- * (sliding count, one ogm_row() per row), then OR the 8 dilated rows of the
- * window and test the two columns.  The old loop called ogm_cell_state() 64
- * times per planning cell - ~100 000 calls per re-plan, which at -O0 on the
- * F446 was most of the measured 0.36-0.53 s.  test_astar.c checks the two
- * against each other cell by cell. */
-int astar_grid_from_ogm(astar_grid_t *g)
+static void astar_dilate_rows(const ogm_window_t *w, int32_t radius)
 {
-  const ogm_window_t *w;
-  uint16_t pc;
-  uint16_t pr;
-  uint16_t c;
-  uint16_t r;
-  const int32_t R = (int32_t)ASTAR_INFLATE_OGM_CELLS;
-
-  if ((g == NULL) || (ogm_valid() == 0U))
-  {
-    return ASTAR_ERR_GRID;
-  }
-  w = ogm_get_window();
-  if ((w->cols == 0U) || (w->rows == 0U) ||
-      (w->cols > OGM_MAX_COLS) || (w->rows > OGM_MAX_ROWS))
-  {
-    return ASTAR_ERR_GRID;
-  }
-  /* 2x2 pooling; an odd last column/row keeps one OGM cell and is unknown
-   * unless that single cell is FREE. */
-  pc = (uint16_t)((w->cols + 1U) / 2U);
-  pr = (uint16_t)((w->rows + 1U) / 2U);
-  if ((pc > ASTAR_MAX_SIDE) || (pr > ASTAR_MAX_SIDE))
-  {
-    pc = (pc > ASTAR_MAX_SIDE) ? ASTAR_MAX_SIDE : pc;
-    pr = (pr > ASTAR_MAX_SIDE) ? ASTAR_MAX_SIDE : pr;
-  }
-  if (astar_grid_init(g, w->min_x_mm, w->min_y_mm, pc, pr) != 0)
-  {
-    return ASTAR_ERR_GRID;
-  }
-
-  g->from_ogm = 1U;
-
-  /* 1. Per OGM row: free bits, outer inflation (R=3), and inner inflation (R=1). */
-  for (r = 0U; r < w->rows; r++)
+  for (uint16_t r = 0U; r < w->rows; r++)
   {
     const int8_t *row = ogm_row(r);
-    uint8_t  occ[OGM_MAX_COLS];
-    int32_t  cnt_outer = 0;
-    int32_t  cnt_inner = 0;
-    int32_t  cc;
-    const int32_t R_inner = (int32_t)ASTAR_INFLATE_INNER_CELLS;
-
-    (void)memset(s_dil_h[r], 0, sizeof(s_dil_h[r]));
-    (void)memset(s_dil_inner[r], 0, sizeof(s_dil_inner[r]));
-    (void)memset(s_free[r], 0, sizeof(s_free[r]));
-    if (row == NULL)
+    int32_t count = 0;
+    memset(s_dil_h[r], 0, sizeof(s_dil_h[r]));
+    for (int32_t c = 0; c < radius && c < w->cols; c++)
     {
-      continue;
+      count += row[c] >= OGM_OCC_LOGODDS;
     }
-    for (cc = 0; cc < (int32_t)w->cols; cc++)
+    for (int32_t c = 0; c < w->cols; c++)
     {
-      occ[cc] = (row[cc] >= (int8_t)OGM_OCC_LOGODDS) ? 1U : 0U;
-      if (row[cc] <= (int8_t)OGM_FREE_LOGODDS)
+      if (c + radius < w->cols)
       {
-        s_free[r][(uint32_t)cc >> 5] |= (1UL << ((uint32_t)cc & 31U));
+        count += row[c + radius] >= OGM_OCC_LOGODDS;
       }
-    }
-    /* Sliding window for outer inflation [cc-R, cc+R]. */
-    for (cc = 0; (cc < R) && (cc < (int32_t)w->cols); cc++)
-    {
-      cnt_outer += (int32_t)occ[cc];
-    }
-    for (cc = 0; cc < (int32_t)w->cols; cc++)
-    {
-      if ((cc + R) < (int32_t)w->cols)
+      if (c > radius)
       {
-        cnt_outer += (int32_t)occ[cc + R];
+        count -= row[c - radius - 1] >= OGM_OCC_LOGODDS;
       }
-      if ((cc - R - 1) >= 0)
+      if (count > 0)
       {
-        cnt_outer -= (int32_t)occ[cc - R - 1];
-      }
-      if (cnt_outer > 0)
-      {
-        s_dil_h[r][(uint32_t)cc >> 5] |= (1UL << ((uint32_t)cc & 31U));
-      }
-    }
-    /* Sliding window for inner inflation [cc-R_inner, cc+R_inner]. */
-    for (cc = 0; (cc < R_inner) && (cc < (int32_t)w->cols); cc++)
-    {
-      cnt_inner += (int32_t)occ[cc];
-    }
-    for (cc = 0; cc < (int32_t)w->cols; cc++)
-    {
-      if ((cc + R_inner) < (int32_t)w->cols)
-      {
-        cnt_inner += (int32_t)occ[cc + R_inner];
-      }
-      if ((cc - R_inner - 1) >= 0)
-      {
-        cnt_inner -= (int32_t)occ[cc - R_inner - 1];
-      }
-      if (cnt_inner > 0)
-      {
-        s_dil_inner[r][(uint32_t)cc >> 5] |= (1UL << ((uint32_t)cc & 31U));
+        s_dil_h[r][(uint32_t)c >> 5] |= 1UL << ((uint32_t)c & 31U);
       }
     }
   }
+}
 
-  /* 2. Per planning row: OR the dilated rows, then classify into blocked/high_cost/unknown/free. */
-  for (r = 0U; r < pr; r++)
+int astar_grid_from_ogm(astar_grid_t *g)
+{
+  static const uint8_t penalty[] = {12U, 24U};
+  _Static_assert(sizeof(penalty) == ASTAR_INFLATE_OGM_CELLS - ASTAR_INFLATE_INNER_CELLS,
+                 "Provide one wall penalty for each passable band");
+  const ogm_window_t *w = ogm_get_window();
+  if (g == NULL || ogm_valid() == 0U || w->cols == 0U || w->rows == 0U ||
+      w->cols > OGM_MAX_COLS || w->rows > OGM_MAX_ROWS)
   {
-    uint32_t vert_outer[ASTAR_OGM_WORDS];
-    uint32_t vert_inner[ASTAR_OGM_WORDS];
-    int32_t  or0 = (int32_t)r * 2;
-    int32_t  oy;
-    uint32_t k;
-    const int32_t R_inner = (int32_t)ASTAR_INFLATE_INNER_CELLS;
+    return ASTAR_ERR_GRID;
+  }
+  uint16_t cols = (uint16_t)((w->cols + 1U) / 2U);
+  uint16_t rows = (uint16_t)((w->rows + 1U) / 2U);
+  cols = cols > ASTAR_MAX_SIDE ? ASTAR_MAX_SIDE : cols;
+  rows = rows > ASTAR_MAX_SIDE ? ASTAR_MAX_SIDE : rows;
+  (void)astar_grid_init(g, w->min_x_mm, w->min_y_mm, cols, rows);
+  g->from_ogm = 1U;
 
-    for (k = 0U; k < ASTAR_OGM_WORDS; k++)
+  for (uint16_t r = 0U; r < rows; r++)
+  {
+    uint16_t y = r * 2U;
+    const int8_t *top = ogm_row(y);
+    const int8_t *bottom = y + 1U < w->rows ? ogm_row(y + 1U) : NULL;
+    for (uint16_t c = 0U; c < cols; c++)
     {
-      vert_outer[k] = 0UL;
-      vert_inner[k] = 0UL;
+      uint16_t x = c * 2U;
+      uint8_t unknown = bottom == NULL || x + 1U >= w->cols ||
+                        top[x] > OGM_FREE_LOGODDS || top[x + 1U] > OGM_FREE_LOGODDS ||
+                        bottom[x] > OGM_FREE_LOGODDS || bottom[x + 1U] > OGM_FREE_LOGODDS;
+      (void)astar_grid_set(g, c, r, 0U, unknown);
     }
-    for (oy = or0 - R; oy <= (or0 + 1 + R); oy++)
-    {
-      if ((oy < 0) || (oy >= (int32_t)w->rows))
-      {
-        continue;
-      }
-      for (k = 0U; k < ASTAR_OGM_WORDS; k++)
-      {
-        vert_outer[k] |= s_dil_h[oy][k];
-      }
-    }
-    for (oy = or0 - R_inner; oy <= (or0 + 1 + R_inner); oy++)
-    {
-      if ((oy < 0) || (oy >= (int32_t)w->rows))
-      {
-        continue;
-      }
-      for (k = 0U; k < ASTAR_OGM_WORDS; k++)
-      {
-        vert_inner[k] |= s_dil_inner[oy][k];
-      }
-    }
+  }
 
-    for (c = 0U; c < pc; c++)
+  for (int32_t radius = ASTAR_INFLATE_OGM_CELLS; radius >= (int32_t)ASTAR_INFLATE_INNER_CELLS; radius--)
+  {
+    astar_dilate_rows(w, radius);
+    for (uint16_t r = 0U; r < rows; r++)
     {
-      int32_t oc0 = (int32_t)c * 2;
-      uint8_t in_outer;
-      uint8_t in_inner;
-      uint8_t blocked;
-      uint8_t unknown = 0U;
-
-      in_outer = astar_bit(vert_outer, oc0);
-      if ((oc0 + 1) < (int32_t)w->cols)
+      uint32_t vertical[ASTAR_OGM_WORDS] = {0U};
+      int32_t y = r * 2;
+      for (int32_t oy = y - radius; oy <= y + 1 + radius; oy++)
       {
-        in_outer |= astar_bit(vert_outer, oc0 + 1);
-      }
-      in_inner = astar_bit(vert_inner, oc0);
-      if ((oc0 + 1) < (int32_t)w->cols)
-      {
-        in_inner |= astar_bit(vert_inner, oc0 + 1);
-      }
-
-      blocked = in_inner;  /* inner inflation = hard blocked */
-      if ((in_outer != 0U) && (in_inner == 0U))
-      {
-        /* In outer but not inner: high_cost zone. Signal with unknown=2. */
-        unknown = 2U;
-      }
-      else if ((in_outer == 0U) && (in_inner == 0U))
-      {
-        /* Outside both: check free vs unknown. */
-        if (((oc0 + 1) >= (int32_t)w->cols) || ((or0 + 1) >= (int32_t)w->rows) ||
-            (astar_bit(s_free[or0], oc0) == 0U) || (astar_bit(s_free[or0], oc0 + 1) == 0U) ||
-            (astar_bit(s_free[or0 + 1], oc0) == 0U) || (astar_bit(s_free[or0 + 1], oc0 + 1) == 0U))
+        if (oy >= 0 && oy < w->rows)
         {
-          unknown = 1U;
+          for (uint32_t k = 0U; k < ASTAR_OGM_WORDS; k++)
+          {
+            vertical[k] |= s_dil_h[oy][k];
+          }
         }
       }
-      (void)astar_grid_set(g, c, r, blocked, unknown);
+      for (uint16_t c = 0U; c < cols; c++)
+      {
+        int32_t x = c * 2;
+        if (astar_bit(vertical, x) || (x + 1 < w->cols && astar_bit(vertical, x + 1)))
+        {
+          if (radius == ASTAR_INFLATE_INNER_CELLS)
+          {
+            (void)astar_grid_set(g, c, r, 1U, 0U);
+          }
+          else
+          {
+            g->wall_cost[astar_index(g, c, r)] = penalty[ASTAR_INFLATE_OGM_CELLS - radius];
+          }
+        }
+      }
     }
   }
   return 0;
@@ -556,8 +445,10 @@ uint8_t astar_grid_relax_start(astar_grid_t *g, int32_t x_mm, int32_t y_mm)
           (c + 1 + clearance >= (int32_t)w->cols) ||
           (r + 1 + clearance >= (int32_t)w->rows) ||
           (astar_grid_blocked(g, (uint16_t)col, (uint16_t)row) == 0U) ||
-          (astar_bit(s_free[r], c) == 0U) || (astar_bit(s_free[r], c + 1) == 0U) ||
-          (astar_bit(s_free[r + 1], c) == 0U) || (astar_bit(s_free[r + 1], c + 1) == 0U))
+          (ogm_row((uint16_t)r)[c] > OGM_FREE_LOGODDS) ||
+          (ogm_row((uint16_t)r)[c + 1] > OGM_FREE_LOGODDS) ||
+          (ogm_row((uint16_t)(r + 1))[c] > OGM_FREE_LOGODDS) ||
+          (ogm_row((uint16_t)(r + 1))[c + 1] > OGM_FREE_LOGODDS))
       {
         continue;
       }
@@ -690,19 +581,7 @@ astar_result_t astar_plan(const astar_grid_t *g,
       {
         continue;
       }
-      /* Step cost: high_cost (inflation zone) = 50, unknown = 3, free = 1. */
-      {
-        uint16_t step_cost = ASTAR_COST_FREE;
-        if ((g->high_cost[nb >> 3] & (uint8_t)(1U << (nb & 7U))) != 0U)
-        {
-          step_cost = ASTAR_COST_HIGH;
-        }
-        else if (astar_grid_unknown(g, (uint16_t)nc, (uint16_t)nr) != 0U)
-        {
-          step_cost = ASTAR_COST_UNKNOWN;
-        }
-        ng = (uint16_t)(s_g[cur] + step_cost);
-      }
+      ng = (uint16_t)(s_g[cur] + astar_grid_step_cost(g, (uint16_t)nc, (uint16_t)nr));
       if (ng >= s_g[nb])
       {
         continue;
@@ -845,7 +724,7 @@ astar_result_t astar_plan_ogm(int32_t start_x_mm, int32_t start_y_mm,
                               astar_point_t *out, uint16_t max_points,
                               uint16_t *out_count, astar_stats_t *stats)
 {
-  static astar_grid_t grid;   /* 400 B: not on the PathGen stack */
+  static astar_grid_t grid;   /* Keep the planning grid off the PathGen stack. */
 
   if (astar_grid_from_ogm(&grid) != 0)
   {

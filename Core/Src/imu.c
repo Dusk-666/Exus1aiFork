@@ -103,6 +103,10 @@ static float    gz_dps;
 static float    ax_g;
 static float    ay_g;
 static imu_stats_t stats;
+static uint32_t last_read_ticks;
+static uint32_t last_read_skipped;
+static uint32_t last_read_errors;
+static int last_i2c_rc;
 static uint8_t  imu_present;
 /* Saturation: the last sample was clipped.  While set, heading_deg was NOT
  * advanced by that sample (the true rate is unknown). Pose bridges with the wheels. */
@@ -383,7 +387,9 @@ int imu_sample_once(void)
   if (enabled) { imu_gap_service_requests(); }
 #endif
 
-  if (imu_rd(IMU_ACCEL_XOUT, raw, 14U) != 0)
+  last_i2c_rc = i2c_bus_mem_read(IMU_ADDR7, IMU_ACCEL_XOUT, raw,
+                                sizeof(raw), IMU_TXN_TMO_MS);
+  if (last_i2c_rc != I2C_BUS_OK)
   {
     /* Count once per sample. The task handles persistent failures after stop. */
     stats.errors++;
@@ -497,6 +503,9 @@ int imu_sample_once(void)
     stats.first_sample_ms = HAL_GetTick();
   }
   stats.samples++;
+  last_read_ticks = stats.ticks;
+  last_read_skipped = stats.skipped;
+  last_read_errors = stats.errors;
   last_ms = HAL_GetTick();
   if (gz_saturated != 0U)
   {
@@ -533,6 +542,15 @@ uint8_t imu_stale(void)
 uint8_t imu_nav_stop_due(void)
 {
   return imu_sample_expired(150U);
+}
+
+void imu_get_outage(imu_outage_t *out)
+{
+  out->age_ms = HAL_GetTick() - last_ms;
+  out->ticks = stats.ticks - last_read_ticks;
+  out->skipped = stats.skipped - last_read_skipped;
+  out->read_errors = stats.errors - last_read_errors;
+  out->last_i2c_rc = last_i2c_rc;
 }
 
 void imu_get(imu_sample_t *out)
